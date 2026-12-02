@@ -2176,12 +2176,14 @@ class CampaignAutopilotTest extends TestCase
     #[TestWith(['verified schedule', true])]
     #[TestWith(['grant expiry', false])]
     #[TestWith(['primary expiry', true])]
+    #[TestWith(['candidate expiry', false])]
+    #[TestWith(['candidate expiry', true])]
     public function test_resume_rolls_back_when_an_authority_cutoff_passes_during_finalization(string $cutoff, bool $eventStaged): void
     {
         $boundary = now()->addSeconds(40)->startOfSecond();
         $revision = app(CampaignPlaybook::class)->import($this->body());
         $primary = app(CampaignControl::class)->approve($revision, $this->user,
-            str_ends_with($cutoff, 'expiry') ? $boundary->toImmutable() : null);
+            in_array($cutoff, ['grant expiry', 'primary expiry'], true) ? $boundary->toImmutable() : null);
         $this->tick();
         $grant = $cutoff === 'primary expiry' ? $this->approveUndirectedArm($primary) : $primary;
         $episode = CampaignEpisode::where('campaign_grant_id', $primary->id)->sole();
@@ -2189,12 +2191,18 @@ class CampaignAutopilotTest extends TestCase
         app(CampaignControl::class)->pause($grant, 'uncertain_action', $grant->arm() ? null : $episode, agent: $this->agent);
         $pause = CampaignEvent::where('campaign_grant_id', $grant->id)->where('kind', 'pause')->sole();
         $this->assertSame('confirmed', app(AutoReconcile::class)->run($lost->fresh())['status']);
+        $candidate = DB::table('game_runtime')->where('key', 'auto_reconcile:resume:'.$pause->id);
         if ($cutoff === 'episode reset') {
             $episode->update(['next_reset_at' => $boundary]);
         } elseif ($cutoff === 'verified schedule') {
             DB::table('game_runtime')->where('key', 'reset_schedule:'.hash('sha256', SpaceTradersClient::BASE_URL))
                 ->update(['value->next_reset' => $boundary->toIso8601String()]);
+        } elseif ($cutoff === 'candidate expiry') {
+            $candidate->update(['value->expires_at' => $boundary->timestamp]);
         }
+        $pausedGrant = $grant->fresh()->getRawOriginal();
+        $pendingCandidate = json_decode($candidate->value('value'), true, flags: JSON_THROW_ON_ERROR);
+        $retryAt = now()->addSeconds(5)->timestamp;
 
         $reached = false;
         $wroteResume = false;
@@ -2214,15 +2222,14 @@ class CampaignAutopilotTest extends TestCase
         app(CampaignUncertaintyResume::class)->retry(hrtime(true) + 2_000_000_000);
 
         $this->assertTrue($reached);
-        $grant->refresh();
-        $this->assertNotNull($grant->paused_at);
+        $this->assertSame($pausedGrant, $grant->fresh()->getRawOriginal());
         $this->assertSame($eventStaged, $wroteResume);
-        $this->assertSame('uncertain_action', $grant->pause_reason);
-        $this->assertSame('pending', $this->resumeStatus($pause));
+        $this->assertSame(array_replace($pendingCandidate, ['next_eligible_at' => $retryAt]),
+            json_decode($candidate->value('value'), true, flags: JSON_THROW_ON_ERROR));
         $this->assertDatabaseMissing('campaign_events', ['kind' => 'resume', 'campaign_grant_id' => $grant->id]);
     }
 
-    public function test_retry_leaves_a_scalar_resume_candidate_untouched(): void
+    public function test_resume_queue_filters_out_scalar_rows(): void
     {
         $row = ['key' => 'auto_reconcile:resume:0', 'value' => '42'];
         DB::table('game_runtime')->insert($row);

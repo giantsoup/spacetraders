@@ -513,34 +513,45 @@ final class AutoReconcileTest extends TestCase
         $this->assertDatabaseCount('fleet_metrics', 0);
     }
 
-    #[TestWith([false])]
-    #[TestWith([true])]
-    public function test_expired_evidence_bundle_records_backoff_without_consuming_a_check(bool $confirmationStaged): void
+    #[TestWith(['ship read'])]
+    #[TestWith(['confirmation write'])]
+    #[TestWith(['claim release'])]
+    public function test_expired_evidence_bundle_records_backoff_without_consuming_a_check(string $phase): void
     {
         $agent = $this->agent();
         $ship = FakeSpaceTraders::ship();
         $action = $this->action($agent, 'orbit', $ship);
         $action->update(['outcome->auto_reconcile' => ['attempts' => 1, 'next_eligible_at' => now()->timestamp]]);
         $ship['nav']['status'] = 'IN_ORBIT';
-        $expire = function () {
-            time_sleep_until($this->claim()['deadline'] + 0.01);
+        $deadline = null;
+        $reached = false;
+        $expire = function () use (&$deadline, &$reached) {
+            $reached = true;
+            time_sleep_until($deadline + 0.01);
+        };
+        DB::listen(function (QueryExecuted $query) use ($phase, $expire, &$reached) {
+            $targetWrite = match ($phase) {
+                'confirmation write' => str_starts_with($query->sql, 'update "ship_actions"')
+                    && collect($query->bindings)->contains(fn ($binding) => is_string($binding) && str_contains($binding, '"status":"confirmed"')),
+                'claim release' => str_starts_with($query->sql, 'insert into "game_runtime"')
+                    && $query->bindings === [self::CLAIM, '{"generation":1,"state":"idle"}'],
+                'ship read' => false,
+            };
+            if (! $reached && $targetWrite) {
+                $expire();
+            }
+        });
+        $this->fake($ship, function () use ($phase, $expire, &$deadline) {
+            $deadline = $this->claim()['deadline'];
+            if ($phase === 'ship read') {
+                $expire();
+            }
 
             return null;
-        };
-        $reached = false;
-        if ($confirmationStaged) {
-            DB::listen(function (QueryExecuted $query) use ($expire, &$reached) {
-                if (! $reached && str_starts_with($query->sql, 'update "ship_actions"')
-                    && collect($query->bindings)->contains(fn ($binding) => is_string($binding) && str_contains($binding, '"status":"confirmed"'))) {
-                    $reached = true;
-                    $expire();
-                }
-            });
-        }
-        $this->fake($ship, $confirmationStaged ? null : $expire);
+        });
 
         $this->assertSame('deferred', app(AutoReconcile::class)->run($action)['status']);
-        $this->assertSame($confirmationStaged, $reached);
+        $this->assertTrue($reached);
         Http::assertSentCount(2);
         $action->refresh();
         $this->assertSame(ActionState::Uncertain, $action->state);

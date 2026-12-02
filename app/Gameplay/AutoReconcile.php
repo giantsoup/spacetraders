@@ -329,6 +329,7 @@ final class AutoReconcile
                 $this->checkTime($claim, $deadline);
                 $this->assertRunning($claim);
                 $this->release($claim);
+                $this->checkTime($claim, $deadline);
                 $this->checkResetBoundary($samples);
 
                 return $result;
