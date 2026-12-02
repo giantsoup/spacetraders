@@ -95,23 +95,33 @@ final class CampaignUncertaintyResume
             if (hrtime(true) >= $deadline) {
                 break;
             }
+            $candidate = null;
             try {
                 $candidate = json_decode($json, true, flags: JSON_THROW_ON_ERROR);
                 app(CampaignControl::class)->clearUncertaintyPause($candidate['pause_event_id'], $deadline);
             } catch (LockContention|RequestDeferred|QueryException) {
                 // Contention changes retry ordering but consumes no resume.
-                DB::table('game_runtime')->where('key', $key)->where('value', $json)->update([
-                    'value' => $this->encode(array_replace($candidate, ['next_eligible_at' => $now + 5])),
-                ]);
+                $this->postponeRetry($key, $json, $candidate, $now + 5);
             } catch (\Throwable $exception) {
                 try {
                     Log::warning('Automatic uncertainty resume could not finish.', ['pause_event' => $key, 'exception_class' => $exception::class]);
-                    DB::table('game_runtime')->where('key', $key)->where('value', $json)->update([
-                        'value' => $this->encode(array_replace($candidate ?? [], ['next_eligible_at' => $now + 30])),
-                    ]);
                 } catch (\Throwable) {
                 }
+                if ($candidate !== null) {
+                    $this->postponeRetry($key, $json, $candidate, $now + 30);
+                }
             }
+        }
+    }
+
+    private function postponeRetry(string $key, string $json, array $candidate, int $eligibleAt): void
+    {
+        try {
+            DB::table('game_runtime')->where('key', $key)->where('value', $json)->update([
+                'value' => $this->encode(array_replace($candidate, ['next_eligible_at' => $eligibleAt])),
+            ]);
+        } catch (\Throwable) {
+            // Leave this candidate due and continue processing the remaining candidates.
         }
     }
 

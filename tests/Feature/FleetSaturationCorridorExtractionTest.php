@@ -12,9 +12,11 @@ use App\Gameplay\AutoReconcile;
 use App\Gameplay\CampaignPlaybook;
 use App\Gameplay\CampaignTrade;
 use App\Gameplay\CorridorBook;
+use App\Gameplay\DeploymentGate;
 use App\Gameplay\ExtractionCalibrator;
 use App\Gameplay\ExtractionSites;
 use App\Gameplay\FleetAllocator;
+use App\Gameplay\FleetMetrics;
 use App\Gameplay\FuelPlanner;
 use App\Gameplay\GameException;
 use App\Gameplay\HostLock;
@@ -50,6 +52,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use Symfony\Component\Yaml\Yaml;
 use Tests\Support\FakeSpaceTraders;
 use Tests\Support\RefusedTransport;
@@ -1104,7 +1107,9 @@ class FleetSaturationCorridorExtractionTest extends TestCase
         $this->assertCount(1, $this->writes('/transfer'));
     }
 
-    public function test_bundle_reconciles_exact_leased_transfer_only_after_obtaining_both_lease_locks(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_bundle_reconciles_exact_leased_transfer_only_after_obtaining_both_lease_locks(bool $closeDeployment): void
     {
         [$miner, $tender, $intent] = $this->readyTransfer();
         $this->installProvider(function (Request $request): void {
@@ -1122,15 +1127,46 @@ class FleetSaturationCorridorExtractionTest extends TestCase
         $held = fopen(config('gameplay.lock_path').'/'.hash('sha256', $heldKey).'.lock', 'c');
         $this->assertTrue(flock($held, LOCK_EX | LOCK_NB));
         $calls = count($this->provider['calls']);
+        $claim = DB::table('game_runtime')->where('key', 'auto_reconcile:bundle_claim');
+        $claimBeforeContention = null;
+        if ($closeDeployment) {
+            config(['cache.default' => 'file', 'cache.stores.file.path' => config('gameplay.lock_path').'/cache']);
+            $this->app->instance(HostLock::class, new class(function () use ($claim, &$claimBeforeContention) {
+                $claimBeforeContention = $claim->value('value');
+                $this->assertSame('draining', app(DeploymentGate::class)->close('before-reconcile-lease-lock')['phase']);
+            }) extends HostLock
+            {
+
+                public function __construct(private readonly \Closure $close) {}
+
+                public function lockedAgentAndShips(int $agentId, array $shipSymbols, bool $writer, callable $work, float $seconds = 15): mixed
+                {
+                    ($this->close)();
+
+                    return parent::lockedAgentAndShips($agentId, $shipSymbols, $writer, $work, $seconds);
+                }
+            });
+        }
         try {
             $this->assertSame('deferred', app(AutoReconcile::class)->run($intent)['status']);
             $this->assertCount($calls, $this->provider['calls']);
             $this->assertSame('uncertain', $this->lease($intent)->state);
-            $this->assertDatabaseMissing('fleet_metrics', ['kind' => 'reconcile_bundle']);
             $this->assertArrayNotHasKey('auto_reconcile', $intent->fresh()->outcome);
-            $claim = DB::table('game_runtime')->where('key', 'auto_reconcile:bundle_claim');
             $heldClaim = json_decode($claim->value('value'), true, flags: JSON_THROW_ON_ERROR);
             $this->assertSame('running', $heldClaim['state']);
+            $this->assertGreaterThan(microtime(true), $heldClaim['expires_at']);
+            if ($closeDeployment) {
+                $this->assertNotNull($claimBeforeContention);
+                $this->assertSame($claimBeforeContention, $claim->value('value'));
+                $this->assertDatabaseMissing('fleet_metrics', ['kind' => 'reconcile_bundle']);
+
+                return;
+            }
+
+            app(FleetMetrics::class)->schedulerPass([]);
+            $scheduler = json_decode(DB::table('fleet_metrics')->where('kind', 'scheduler')->latest('id')->value('data'), true, flags: JSON_THROW_ON_ERROR);
+            $this->assertSame('deferred', $scheduler['reconcile_bundle']['status'] ?? null);
+            $this->assertSame(1, $scheduler['reconcile_bundle']['lock_deferrals']);
             $heldClaim['expires_at'] = microtime(true) - 1;
             $claim->update(['value' => json_encode($heldClaim)]);
         } finally {

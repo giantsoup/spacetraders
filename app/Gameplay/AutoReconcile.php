@@ -114,12 +114,12 @@ final class AutoReconcile
                 $agent = Agent::findOrFail($action->agent_id);
                 $report = $this->inspect($action, $agent);
                 if (in_array($report['status'], ['reset_mismatch', 'authority_blocked'], true)) {
-                    $this->recordUnclaimedDisposition($action, $report, $deadline);
+                    $this->recordUnclaimedDisposition($action, $report['status'], $deadline);
 
                     continue;
                 }
                 if ($this->exhausted($action)) {
-                    $this->recordUnclaimedDisposition($action, ['status' => 'unavailable'], $deadline);
+                    $this->recordUnclaimedDisposition($action, 'unavailable', $deadline);
 
                     continue;
                 }
@@ -166,7 +166,6 @@ final class AutoReconcile
 
             return array_replace($report, $result);
         } catch (\Throwable $exception) {
-            // Lock acquisition failed before the bundle owned every required host lock.
             return array_replace($report, $this->bundleFailure($action, $exception));
         }
     }
@@ -229,7 +228,17 @@ final class AutoReconcile
             }
         }
 
-        return $locks->lockedAgentAndShips($agent->id, $symbols, $writer, $collect, seconds: 0);
+        try {
+            return $locks->lockedAgentAndShips($agent->id, $symbols, $writer, $collect, seconds: 0);
+        } catch (LockContention) {
+            try {
+                $this->guarded(fn () => $this->recordMetrics(new BundleMetrics, $claim, $started, 'deferred', lockDeferral: true));
+            } catch (\Throwable) {
+                // Diagnostics are best effort. Leave the claim to expire.
+            }
+
+            return ['status' => 'deferred'];
+        }
     }
 
     private function collectAndFinalize(Agent $agent, ShipAction $action, ?object $lease, array $claim, int $deadline, int $started): array
@@ -239,8 +248,9 @@ final class AutoReconcile
         $metrics = new BundleMetrics;
         $requestsAtStart = FleetMetrics::requestTotal();
         $calls = 0;
-        $guard = function () use ($claim, $deadline, &$calls) {
+        $guard = function () use ($claim, $deadline, $samples, &$calls) {
             $this->checkTime($claim, $deadline);
+            $resetDeadline = $this->checkResetBoundary($samples);
             $delay = $this->hostDelay();
             if ($delay > 0) {
                 throw new RequestDeferred('Recovery waits for host cooldown.', $delay, 'host_cooldown');
@@ -249,7 +259,7 @@ final class AutoReconcile
                 throw new RequestDeferred('Recovery evidence deadline reached.', 5, 'transport_deadline');
             }
 
-            return $claim['deadline'] - 1.6;
+            return min($claim['deadline'] - 1.6, $resetDeadline ?? INF);
         };
 
         $error = null;
@@ -273,9 +283,7 @@ final class AutoReconcile
                     || ($lease && $this->executor->settlementLease($agent, $action) != $lease)) {
                     throw new RequestDeferred('Recovery action or authority changed.', 5, 'recovery_state');
                 }
-                if ($samples->schedule && ! CarbonImmutable::parse($samples->schedule['next_reset'])->isFuture()) {
-                    throw new RequestDeferred('The verified reset boundary elapsed.', 5, 'recovery_state');
-                }
+                $this->checkResetBoundary($samples);
 
                 $source = null;
                 $status = 'evidence_ready';
@@ -313,6 +321,7 @@ final class AutoReconcile
                 $this->checkTime($claim, $deadline);
                 $this->assertRunning($claim);
                 $this->release($claim);
+                $this->checkResetBoundary($samples);
 
                 return $result;
             }, 1);
@@ -467,10 +476,15 @@ final class AutoReconcile
         }
     }
 
-    private function recordUnclaimedDisposition(ShipAction $action, array $report, int $deadline): void
+    private function recordUnclaimedDisposition(ShipAction $action, string $status, int $deadline): void
     {
-        $this->guarded(function () use ($action, $report, $deadline) {
-            if (hrtime(true) < $deadline && ! $this->inUse($this->claim())) {
+        $this->guarded(function () use ($action, $status, $deadline) {
+            if (hrtime(true) >= $deadline || $this->inUse($this->claim())) {
+                return;
+            }
+
+            $report = $status === 'unavailable' ? ['status' => $status] : $this->inspect($action, Agent::findOrFail($action->agent_id));
+            if (in_array($report['status'], ['unavailable', 'reset_mismatch', 'authority_blocked'], true)) {
                 $this->recordLocalDisposition($action, $report);
             }
         });
@@ -552,6 +566,22 @@ final class AutoReconcile
         if ($session !== $claim['session']) {
             throw new RequestDeferred('The engine session changed.', 5, 'recovery_claim');
         }
+    }
+
+    private function checkResetBoundary(ReconcileSamples $samples): ?float
+    {
+        $boundary = $samples->resetBoundary();
+        if ($boundary === null) {
+            return null;
+        }
+
+        $wallTime = microtime(true);
+        $remaining = CarbonImmutable::now('UTC')->diffInSeconds($boundary, false);
+        if ($remaining <= 0) {
+            throw new RequestDeferred('The verified reset boundary elapsed.', 5, 'recovery_state');
+        }
+
+        return $wallTime + $remaining;
     }
 
     private function hostDelay(): int

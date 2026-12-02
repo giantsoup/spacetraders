@@ -33,10 +33,14 @@ final class ReconcileSamples
         return $this->ship($symbol) ?? throw new GameException('Fresh ship evidence was unavailable.');
     }
 
+    public function resetBoundary(): ?CarbonImmutable
+    {
+        return $this->schedule ? CarbonImmutable::parse($this->schedule['next_reset'], 'UTC') : null;
+    }
+
     public function hasFreshReset(string $reset): bool
     {
-        return $this->schedule && $this->schedule['reset_id'] === $reset
-            && CarbonImmutable::parse($this->schedule['next_reset'])->isFuture();
+        return ($this->schedule['reset_id'] ?? null) === $reset && $this->resetBoundary()?->isFuture();
     }
 
     public function evidence(): array

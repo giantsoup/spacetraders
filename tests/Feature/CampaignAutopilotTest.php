@@ -29,6 +29,7 @@ use App\Gameplay\EngineGate;
 use App\Gameplay\FuelPlanner;
 use App\Gameplay\GameException;
 use App\Gameplay\HostLock;
+use App\Gameplay\LockContention;
 use App\Gameplay\MiningPlanner;
 use App\Gameplay\OperationPlanner;
 use App\Gameplay\OpportunityAssessor;
@@ -2358,6 +2359,56 @@ class CampaignAutopilotTest extends TestCase
         app(AutoReconcile::class)->dispatch();
         $this->assertNull($grant->fresh()->paused_at);
         $this->assertNull($arm->fresh()->paused_at);
+    }
+
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function test_retry_metadata_write_failure_does_not_prevent_the_next_candidate_from_resuming(bool $contention): void
+    {
+        $grant = $this->approve();
+        $this->tick();
+        $action = $this->loseStationaryResponse();
+        $this->tick();
+        $this->assertSame('confirmed', app(AutoReconcile::class)->run($action->fresh())['status']);
+        $pause = CampaignEvent::where('campaign_grant_id', $grant->id)->where('kind', 'pause')->sole();
+        $firstKey = 'auto_reconcile:resume:0';
+        $firstAgent = $this->agent->id + 1;
+        $first = ['pause_event_id' => 0, 'agent_id' => $firstAgent, 'status' => 'pending',
+            'next_eligible_at' => now()->subSecond()->timestamp, 'expires_at' => now()->addMinute()->timestamp];
+        DB::table('game_runtime')->insert(['key' => $firstKey, 'value' => json_encode($first, JSON_THROW_ON_ERROR)]);
+        DB::unprepared("CREATE TRIGGER reject_candidate_retry BEFORE UPDATE ON game_runtime
+            WHEN OLD.key = 'auto_reconcile:resume:0' BEGIN SELECT RAISE(ABORT, 'fixture retry write failure'); END");
+        $locks = new class('agent-'.$firstAgent, $contention) extends HostLock
+        {
+            public bool $reached = false;
+
+            public function __construct(private readonly string $firstKey, private readonly bool $contention) {}
+
+            public function scoped(string $key, callable $work, float $seconds = 0): mixed
+            {
+                if ($key === $this->firstKey) {
+                    $this->reached = true;
+                    throw $this->contention ? new LockContention('Fixture agent lock contention.') : new \RuntimeException('Fixture agent lock error.');
+                }
+
+                return parent::scoped($key, $work, $seconds);
+            }
+        };
+        $this->app->instance(HostLock::class, $locks);
+        $retryWriteAttempted = false;
+        DB::connection()->beforeExecuting(function (string $sql, array $bindings) use ($firstKey, &$retryWriteAttempted) {
+            if (str_starts_with($sql, 'update "game_runtime"') && in_array($firstKey, $bindings, true)) {
+                $retryWriteAttempted = true;
+            }
+        });
+
+        app(AutoReconcile::class)->dispatch();
+
+        $this->assertTrue($locks->reached);
+        $this->assertTrue($retryWriteAttempted);
+        $this->assertSame($first['next_eligible_at'], DB::table('game_runtime')->where('key', $firstKey)->value('value->next_eligible_at'));
+        $this->assertNull($grant->fresh()->paused_at);
+        $this->assertSame('consumed', $this->resumeStatus($pause));
     }
 
     #[TestWith(['sale'])]

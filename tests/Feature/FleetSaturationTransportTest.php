@@ -1559,12 +1559,18 @@ class FleetSaturationTransportTest extends TestCase
     }
 
     #[TestWith(['active'])]
+    #[TestWith(['in transit'])]
+    #[TestWith(['arrival outside cleanup'])]
+    #[TestWith(['expired grant'])]
     #[TestWith(['stopping'])]
     #[TestWith(['expired'])]
     public function test_bundle_drifts_only_until_the_original_cruise_restoration_is_settled(string $runState): void
     {
         $run = $this->startDriftPosition();
-        $this->world['travel_seconds'] = 90;
+        $cleanupDeadline = CarbonImmutable::parse($run->plan['route']['cleanup']['expires_at']);
+        $this->world['travel_seconds'] = $runState === 'arrival outside cleanup'
+            ? (int) $this->epoch->diffInSeconds($cleanupDeadline) + 10
+            : 90;
         $this->world['fuel_consumption'] = 3;
         $this->world['navigation_damage_receipt'] = 'failed refresh';
         $this->world['navigation_refresh_error'] = true;
@@ -1575,9 +1581,14 @@ class FleetSaturationTransportTest extends TestCase
         $this->assertTrue($navigation->outcome['response_validated']);
         $this->world['navigation_refresh_error'] = false;
         $this->world['navigation_damage_receipt'] = null;
-        $this->travelTo($runState === 'expired'
-            ? CarbonImmutable::parse($run->plan['route']['cleanup']['expires_at'])->addSecond()
-            : $this->epoch->addSeconds(92));
+        if ($runState === 'expired grant') {
+            CampaignGrant::whereKey($this->episode->campaign_grant_id)->update(['expires_at' => now()->subSecond()]);
+        }
+        $inTransit = in_array($runState, ['in transit', 'arrival outside cleanup'], true);
+        if (! $inTransit) {
+            $this->travelTo($runState === 'expired' ? $cleanupDeadline->addSecond() : $this->epoch->addSeconds(92));
+        }
+        $keepRunning = in_array($runState, ['active', 'in transit'], true);
         $runner = app(AutomationRunner::class);
         if ($runState === 'stopping') {
             $runner->stop($run);
@@ -1586,11 +1597,19 @@ class FleetSaturationTransportTest extends TestCase
         $result = app(AutoReconcile::class)->run($navigation);
         $this->assertSame('confirmed', $result['status']);
         $this->assertSame('retained_validated_receipt', $result['source']);
-        $this->assertSame($runState !== 'active', $navigation->fresh()->review_required);
-        $this->assertSame($runState === 'active', $navigation->fresh()->outcome['position_review_pending']);
-        if ($runState === 'active') {
+        $this->assertSame(! $keepRunning, $navigation->fresh()->review_required);
+        $this->assertSame($keepRunning, $navigation->fresh()->outcome['position_review_pending']);
+        if ($keepRunning) {
             $this->assertNull($run->fresh()->stop_requested_at);
+            $this->assertSame(RunState::Running, $run->fresh()->state);
             $this->assertSame('cleanup', $run->fresh()->totals['position_phase']);
+            if ($inTransit) {
+                $this->assertSame('IN_TRANSIT', $this->fields()['nav']['value']['status']);
+                $this->advance($run);
+                $this->assertCount(2, $this->world['writes']);
+                $this->assertFalse($navigation->fresh()->review_required);
+                $this->at(92);
+            }
             $this->advance($run);
             $this->assertSame('CRUISE', $this->fields()['nav']['value']['flightMode']);
             $this->assertTrue($navigation->fresh()->review_required);
@@ -1600,7 +1619,7 @@ class FleetSaturationTransportTest extends TestCase
             $this->assertTrue($navigation->fresh()->outcome['position_cleanup_pending']);
             $this->assertSame('DRIFT', $this->fields()['nav']['value']['flightMode']);
         }
-        $this->assertCount($runState === 'active' ? 3 : 2, $this->world['writes']);
+        $this->assertCount($keepRunning ? 3 : 2, $this->world['writes']);
     }
 
     #[TestWith([false])]

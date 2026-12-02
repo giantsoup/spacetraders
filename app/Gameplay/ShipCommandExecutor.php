@@ -2219,7 +2219,7 @@ class ShipCommandExecutor
     private function continueRecoveredCleanup(Agent $agent, ShipAction $action, AutomationRun $run): bool
     {
         if ($run->plan_version !== 8 || $run->active_agent_id !== $agent->id || $run->stop_requested_at
-            || $run->state === RunState::Stopping || ! app(AutomationRunner::class)->positionCleanupDeadline($run, $agent)) {
+            || $run->state === RunState::Stopping) {
             return false;
         }
 
@@ -2229,7 +2229,7 @@ class ShipCommandExecutor
         }
         $cleanup = clone $run;
         $cleanup->totals = $totals;
-        if (! app(CampaignSafety::class)->positionModeAllowed($cleanup, $agent, 'CRUISE')) {
+        if (! app(CampaignSafety::class)->canContinuePositionCleanup($cleanup, $agent)) {
             return false;
         }
 

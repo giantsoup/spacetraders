@@ -2112,8 +2112,7 @@ class CampaignDirector
                     || ($reason && empty($run->plan['sell_only'])) || ($draining !== null && empty($run->plan['sell_only']))
                     || (! $settling && app(CampaignSafety::class)->windDown($episode) && empty($run->plan['sell_only'])));
                 $cleanup = ($run->totals['position_phase'] ?? null) === 'cleanup' && ! $run->stop_requested_at && $grant->available() && ! $reason
-                    && app(AutomationRunner::class)->positionCleanupDeadline($run, $agent)
-                    && app(CampaignSafety::class)->positionModeAllowed($run, $agent, 'CRUISE');
+                    && app(CampaignSafety::class)->canContinuePositionCleanup($run, $agent);
                 if ($cleanup) {
                     $remainingRuns->push($run);
 

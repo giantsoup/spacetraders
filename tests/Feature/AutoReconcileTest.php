@@ -30,6 +30,8 @@ use App\Models\ShipAction;
 use App\Models\User;
 use App\Queue\RequireEngineWorker;
 use App\Services\SpaceTradersClient;
+use Carbon\CarbonImmutable;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
 use Illuminate\Queue\WorkerOptions;
@@ -39,6 +41,7 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\Support\CampaignBridgeFixture;
 use Tests\Support\EngineFixture;
 use Tests\Support\FakeEngineHost;
@@ -309,6 +312,120 @@ final class AutoReconcileTest extends TestCase
         $this->assertSame('replacement-credential', $agent->fresh()->credential());
         $this->assertSame(ActionState::Confirmed, $action->fresh()->state);
         Http::assertSentCount(2);
+    }
+
+    #[TestWith(['authority_blocked'])]
+    #[TestWith(['reset_mismatch'])]
+    public function test_unclaimed_disposition_rechecks_authority_after_a_same_row_reimport(string $staleStatus): void
+    {
+        $agent = $this->agent();
+        $agent->update(['connection_state' => 'invalid_credential']);
+        if ($staleStatus === 'reset_mismatch') {
+            DB::table('game_runtime')->insert(['key' => $this->scheduleKey(),
+                'value' => json_encode(['reset_id' => '2026-12-01', 'next_reset' => self::NEXT_RESET], JSON_THROW_ON_ERROR)]);
+        }
+        $action = $this->action($agent, 'orbit', FakeSpaceTraders::ship());
+        Queue::fake([ReconcileUncertainAction::class]);
+
+        $this->app->instance(DeploymentGate::class, new class($agent) extends DeploymentGate
+        {
+            public ?int $replacementId = null;
+
+            public function __construct(private readonly Agent $agent) {}
+
+            public function admitRecovery(callable $work): mixed
+            {
+                $this->replacementId ??= app(AgentRegistration::class)->save(User::findOrFail($this->agent->user_id),
+                    ['symbol' => $this->agent->name, 'startingFaction' => $this->agent->faction],
+                    'replacement-credential', $this->agent->reset_id)->id;
+
+                return parent::admitRecovery($work);
+            }
+        });
+        $gate = app(DeploymentGate::class);
+        $recovery = app(AutoReconcile::class);
+
+        $this->assertSame($staleStatus, $recovery->inspect($action, $agent)['status']);
+        $recovery->dispatch();
+        $this->assertSame($agent->id, $gate->replacementId);
+        $this->assertSame('unsynchronized', $agent->fresh()->connection_state);
+        $this->assertSame([], $action->fresh()->outcome);
+
+        $recovery->dispatch();
+        Queue::assertPushed(ReconcileUncertainAction::class, fn ($job) => $job->actionId === $action->id);
+    }
+
+    public function test_bundle_stops_authenticated_reads_when_the_verified_reset_passes_after_the_actor_get(): void
+    {
+        $agent = $this->agent();
+        $ship = FakeSpaceTraders::ship();
+        $action = $this->action($agent, 'buy', $ship);
+        $this->travelTo(CarbonImmutable::parse(self::NEXT_RESET)->subSeconds(2));
+        $deadline = null;
+        $budget = new class extends RequestBudget
+        {
+            public ?float $actorDeadline = null;
+
+            public function reserve(?string $token = null, ?string $account = null, string $priority = 'discovery', float $maxWait = 0.75, ?float $baseMaxWait = null, ?float $deadline = null): void
+            {
+                if ($token !== null) {
+                    $this->actorDeadline ??= $deadline;
+                }
+
+                parent::reserve($token, $account, $priority, $maxWait, $baseMaxWait, $deadline);
+            }
+        };
+        $this->app->instance(RequestBudget::class, $budget);
+        $this->fake($ship, function () use (&$deadline) {
+            $deadline = microtime(true) + 2.1;
+            $this->travel(3)->seconds();
+
+            return null;
+        });
+        Http::fake([
+            SpaceTradersClient::BASE_URL.'/my/agent' => Http::response(['data' => ['symbol' => $agent->name, 'credits' => $agent->credits]]),
+            SpaceTradersClient::BASE_URL.'/systems/X1-TEST/waypoints/X1-TEST-ROCK/market' => Http::response(['data' => [
+                'symbol' => 'X1-TEST-ROCK', 'imports' => [], 'exports' => [], 'exchange' => [], 'transactions' => [],
+            ]]),
+        ]);
+
+        $this->assertSame('deferred', app(AutoReconcile::class)->run($action)['status']);
+        Http::assertSentCount(2);
+        $this->assertNotNull($budget->actorDeadline);
+        $this->assertLessThanOrEqual($deadline, $budget->actorDeadline);
+        $this->assertSame(ActionState::Uncertain, $action->fresh()->state);
+        $this->assertArrayNotHasKey('evidence', $action->fresh()->outcome['auto_reconcile']);
+    }
+
+    #[TestWith(['confirmed'])]
+    #[TestWith(['evidence_ready'])]
+    public function test_bundle_rolls_back_when_the_verified_reset_passes_during_the_final_write(string $status): void
+    {
+        $agent = $this->agent();
+        $ship = FakeSpaceTraders::ship();
+        $action = $this->action($agent, 'orbit', $ship);
+        $ship['nav']['status'] = $status === 'confirmed' ? 'IN_ORBIT' : 'DOCKED';
+        $this->travelTo(CarbonImmutable::parse(self::NEXT_RESET)->subSeconds(2));
+        $this->fake($ship);
+
+        $reached = false;
+        DB::listen(function (QueryExecuted $query) use ($status, &$reached) {
+            if (! $reached && str_starts_with($query->sql, 'update "ship_actions"')
+                && collect($query->bindings)->contains(fn ($binding) => is_string($binding) && str_contains($binding, '"status":"'.$status.'"'))) {
+                $reached = true;
+                $this->travel(3)->seconds();
+            }
+        });
+
+        $this->assertSame('deferred', app(AutoReconcile::class)->run($action)['status']);
+        $this->assertTrue($reached);
+        Http::assertSentCount(2);
+        $this->assertSame(ActionState::Uncertain, $action->fresh()->state);
+        $recovery = $action->fresh()->outcome['auto_reconcile'] ?? [];
+        $this->assertArrayNotHasKey('evidence', $recovery);
+        $this->assertSame(0, $recovery['attempts'] ?? 0);
+        $this->assertDatabaseMissing('fleet_metrics', ['kind' => 'reconcile_bundle', 'data->status' => $status]);
+        $this->assertDatabaseCount('ship_state_chains', 0);
     }
 
     public function test_engine_close_between_bundle_reads_discards_partial_evidence(): void
