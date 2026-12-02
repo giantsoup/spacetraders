@@ -3,6 +3,7 @@
 namespace App\Gameplay\Bridge;
 
 use App\Gameplay\CampaignHealth;
+use App\Gameplay\PositionCleanup;
 use App\Models\CampaignEvent;
 use App\Models\CampaignGrant;
 use App\Models\LocalEngine;
@@ -34,19 +35,28 @@ final class BridgeAttention
         $agents = [];
         if ($scope->primary) {
             $holds = app(BridgeDrain::class)->budgetHolds() ?? [];
+            $positionHolds = app(PositionCleanup::class)->holds()->whereIn('agent_id', $scope->currentAgents->pluck('id'))
+                ->orderBy('id')->get()->groupBy('agent_id');
+            $guards = app(BridgeGuards::class);
             foreach ($scope->primaries as $primary) {
                 $symbol = $primary->agent_symbol;
                 $agent = $scope->currentAgents->get($symbol);
                 $arms = $scope->allArms->get($symbol, collect());
                 $stops = self::stops($primary, $arms, $scope->allOpenEpisodes, in_array($symbol, $holds, true));
+                $position = $agent ? $guards->positionBlockers($agent, $positionHolds->get($agent->id, collect())) : [];
                 $agents[] = [
                     'symbol' => $symbol,
                     'credits' => $agent?->credits,
                     'state' => self::state($primary, $stops, $agent !== null, $scope->allOpenEpisodes->has($primary->id)),
-                    'needs_you' => count($stops),
+                    'needs_you' => count($stops) + count($position),
                 ];
                 if ($symbol === $scope->symbol) {
                     array_push($cards, ...self::cards($scope, $stops));
+                    foreach ($position as $blocker) {
+                        $cards[] = ['code' => $blocker['code'], 'scope' => 'one ship', 'ship' => $blocker['ship'],
+                            'title' => 'Restore CRUISE', 'detail' => $blocker['message'], 'href' => $blocker['href'],
+                            'link_label' => 'Open flight deck'];
+                    }
                 }
             }
             array_push($watching, ...self::campaignWatching($scope, ! $stale && $engine?->state === 'running'));

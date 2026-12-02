@@ -2,6 +2,7 @@
 
 namespace App\Console\Commands;
 
+use App\Gameplay\AutoReconcile;
 use App\Gameplay\CampaignDirector;
 use App\Gameplay\CampaignHealth;
 use App\Gameplay\DeploymentGate;
@@ -123,6 +124,7 @@ class DispatchDueSpaceTraders extends Command
         }
         $this->metrics($timing + ['dispatch' => microtime(true) - $started]);
         $this->watchGate();
+        app(AutoReconcile::class)->dispatch();
 
         return self::SUCCESS;
     }

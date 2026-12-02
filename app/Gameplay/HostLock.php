@@ -130,12 +130,16 @@ class HostLock
         if (! is_dir($directory)) {
             @mkdir($directory, 0700, true);
         }
-        $handle = fopen($path, 'c');
-        if ($handle === false || ! flock($handle, $mode | LOCK_NB)) {
-            if (is_resource($handle)) {
-                fclose($handle);
+        $handle = @fopen($path, 'c');
+        if ($handle === false) {
+            throw new GameException('Could not open the command boundary lock.');
+        }
+        if (! flock($handle, $mode | LOCK_NB, $wouldBlock)) {
+            fclose($handle);
+            if ($wouldBlock) {
+                throw new LockContention('Another operation owns this command boundary. Retry shortly.');
             }
-            throw new GameException('Another operation owns this command boundary. Retry shortly.', retryAfter: 2);
+            throw new GameException('Could not acquire the command boundary lock.');
         }
         try {
             if (! $held) {

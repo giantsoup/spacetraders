@@ -10,6 +10,7 @@ use App\Models\CampaignGrant;
 use App\Models\GameObservation;
 use App\Models\LocalEngine;
 use App\Models\Ship;
+use App\Models\ShipAction;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -28,7 +29,9 @@ class CampaignHealth
     public function problems(?CampaignGrant $selected = null): array
     {
         if ($selected) {
-            return $this->grantProblems($selected);
+            $agent = Agent::where('user_id', $selected->user_id)->where('name', $selected->agent_symbol)->unarchived()->latest('id')->first();
+
+            return $this->grantProblems($selected) + ($agent ? $this->uncertaintyProblems($agent) + $this->positionProblems($agent) : []);
         }
         $grants = CampaignGrant::allPrimaries()->get();
         $problems = [];
@@ -38,7 +41,25 @@ class CampaignHealth
             }
         }
 
-        return $problems;
+        return $problems + $this->uncertaintyProblems() + $this->positionProblems();
+    }
+
+    private function positionProblems(?Agent $agent = null): array
+    {
+        $cleanup = app(PositionCleanup::class);
+
+        return $cleanup->holds($agent)->orderBy('id')->get()->mapWithKeys(fn (ShipAction $hold) => [
+            "position_cleanup:{$hold->agent_id}:{$hold->reset_id}:{$hold->ship_symbol}:{$hold->id}" => $cleanup->message($hold).' '.route('agents.show', ['agent' => $hold->agent_id]).'#activity',
+        ])->all();
+    }
+
+    private function uncertaintyProblems(?Agent $agent = null): array
+    {
+        return ShipAction::where('state', 'uncertain')->whereIn('outcome->auto_reconcile->status', ['evidence_ready', 'unavailable', 'authority_blocked'])
+            ->when($agent, fn ($query) => $query->where('agent_id', $agent->id)->where('reset_id', $agent->reset_id))
+            ->orderBy('id')->get()->mapWithKeys(fn (ShipAction $action) => [
+                "uncertain_action:{$action->agent_id}:{$action->reset_id}:{$action->id}" => "Action #{$action->id} needs operator review. Inspect its reconciliation evidence on the flight deck at ".route('agents.show', ['agent' => $action->agent_id]).'#activity',
+            ])->all();
     }
 
     private function grantProblems(?CampaignGrant $grant): array
@@ -151,7 +172,8 @@ class CampaignHealth
                         }
                         if (in_array($reason, ['uncertain_action', 'unexplained_change'], true)) {
                             foreach (collect([$grant])->merge($agent->reset_id === $episode->reset_id ? app(CampaignFleet::class)->currentArms($agent) : collect()) as $affected) {
-                                app(CampaignControl::class)->pause($affected, $reason);
+                                app(CampaignControl::class)->pause($affected, $reason, $affected->id === $grant->id ? $episode : null,
+                                    resetId: $agent->reset_id, agent: $agent);
                             }
                         }
                     });

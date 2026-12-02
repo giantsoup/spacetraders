@@ -270,11 +270,10 @@ class CampaignSafety
         if (! $boundaryOnly && $reason && $reason !== 'consecutive_losing_loads' && ! app(HostLock::class)->holdsShared('agent-'.$agent->id)) {
             app(CampaignControl::class)->pause($grant, $reason, $episode);
         }
-        if (($reason && ($reason !== 'consecutive_losing_loads' || empty($run->plan['sell_only'])))
-            || ! $grant->fresh()->available() || $episode->closed_at || $run->reset_id !== $episode->reset_id || $agent->id !== $episode->agent_id || $agent->reset_id !== $episode->reset_id
-            || ($grant->arm() && CampaignDirector::armReset($grant, $agent->reset_id, CampaignDirector::cachedSchedule()) !== $agent->reset_id)) {
+        if ($reason && ($reason !== 'consecutive_losing_loads' || empty($run->plan['sell_only']))) {
             throw new GameException('Campaign authority is paused, closed or awaiting liquidation.');
         }
+        $this->assertCampaignAuthority($run, $agent, $episode, $grant->fresh());
         if ($split && $command !== null && ($this->hasShipUncertaintyHold($agent, $run->ship_symbol)
             || ($command === 'transfer' && $this->hasShipUncertaintyHold($agent, (string) ($arguments['targetShip'] ?? ''))))) {
             throw new GameException('This ship or its transfer partner has an unresolved action.', retryAfter: 5);
@@ -380,6 +379,15 @@ class CampaignSafety
         }
     }
 
+    private function assertCampaignAuthority(AutomationRun $run, Agent $agent, CampaignEpisode $episode, CampaignGrant $grant): void
+    {
+        if (! $grant->available() || $episode->closed_at || $run->reset_id !== $episode->reset_id || $agent->id !== $episode->agent_id
+            || $agent->reset_id !== $episode->reset_id
+            || ($grant->arm() && CampaignDirector::armReset($grant, $agent->reset_id, CampaignDirector::cachedSchedule()) !== $agent->reset_id)) {
+            throw new GameException('Campaign authority is paused, closed or awaiting liquidation.');
+        }
+    }
+
     private function checkSaturationAuthority(AutomationRun $run, CampaignGrant $grant, CampaignEpisode $episode, Agent $agent, ?CampaignGrant $authority, ?array $policy, ?string $command, array $arguments): void
     {
         $plan = $run->plan;
@@ -475,7 +483,48 @@ class CampaignSafety
             return false;
         }
         $ship = Ship::where('agent_id', $agent->id)->where('symbol', $run->ship_symbol)->first()?->snapshot;
-        if (($ship['cargo']['units'] ?? null) !== 0 || ! in_array($ship['nav']['status'] ?? null, ['DOCKED', 'IN_ORBIT'], true)) {
+
+        return in_array($ship['nav']['status'] ?? null, ['DOCKED', 'IN_ORBIT'], true) && $this->positionModeEligible($run, $ship, $mode);
+    }
+
+    public function canContinuePositionCleanup(AutomationRun $run, Agent $agent): bool
+    {
+        if ($run->plan_version !== 8 || $run->strategy !== 'position' || ($run->plan['route']['mode'] ?? null) !== 'DRIFT') {
+            return false;
+        }
+        $ship = Ship::where('agent_id', $agent->id)->where('symbol', $run->ship_symbol)->first()?->snapshot;
+        $status = $ship['nav']['status'] ?? null;
+        if (! in_array($status, ['DOCKED', 'IN_ORBIT', 'IN_TRANSIT'], true) || ! $this->positionModeEligible($run, $ship, 'CRUISE')) {
+            return false;
+        }
+        $episode = CampaignEpisode::find($run->campaign_episode_id);
+        if (! $episode?->next_reset_at->isFuture() || ! empty($episode->state['pending_pause'])) {
+            return false;
+        }
+        $grant = $episode->grant();
+        try {
+            $this->assertCampaignAuthority($run, $agent, $episode, $grant);
+            $authority = $this->saturationGrant($episode, $agent);
+            $policy = $authority ? CampaignPlaybook::saturationPolicy($authority->revision()->body) : null;
+            $this->checkSaturationAuthority($run, $grant, $episode, $agent, $authority, $policy, 'flight_mode', ['flightMode' => 'CRUISE']);
+        } catch (GameException) {
+            return false;
+        }
+
+        if ($status !== 'IN_TRANSIT') {
+            return true;
+        }
+
+        $deadline = $this->planTime($run->plan['route']['cleanup']['expires_at'] ?? $run->plan['cleanup']['expires_at'] ?? null);
+        $wake = $this->planTime($ship['nav']['route']['arrival'] ?? null)?->addSecond()->max(now()->toImmutable()->addSecond());
+
+        return $deadline !== null && $wake !== null && $wake->lt($deadline) && $wake->lt($episode->next_reset_at)
+            && ($grant->expires_at === null || $wake->lt($grant->expires_at));
+    }
+
+    private function positionModeEligible(AutomationRun $run, array $ship, string $mode): bool
+    {
+        if (($ship['cargo']['units'] ?? null) !== 0) {
             return false;
         }
         $current = $ship['nav']['flightMode'];

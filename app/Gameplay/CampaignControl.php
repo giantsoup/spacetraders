@@ -500,19 +500,57 @@ class CampaignControl
         });
     }
 
-    public function pause(CampaignGrant $grant, string $reason, ?CampaignEpisode $episode = null, ?string $resetId = null): void
+    /** Call under the campaign lock. */
+    public function pausePrimary(CampaignGrant $grant): void
     {
-        DB::transaction(function () use ($grant, $reason, $episode, $resetId) {
+        DB::transaction(function () use ($grant) {
+            $agent = Agent::unarchived()->where('user_id', $grant->user_id)->where('name', $grant->agent_symbol)->latest('id')->first();
+            $this->pause($grant, 'operator_pause', resetId: $agent?->reset_id);
+            if ($agent) {
+                foreach (app(CampaignFleet::class)->currentArms($agent) as $arm) {
+                    if ($arm->paused_at && $arm->pause_reason === 'uncertain_action') {
+                        $this->pause($arm, 'operator_pause', resetId: $agent->reset_id);
+                    }
+                }
+            }
+        });
+    }
+
+    public function pause(CampaignGrant $grant, string $reason, ?CampaignEpisode $episode = null, ?string $resetId = null, ?Agent $agent = null): void
+    {
+        DB::transaction(function () use ($grant, $reason, $episode, $resetId, $agent) {
             $grant->refresh();
             if (! $grant->paused_at) {
                 $drain = BridgeDrain::marker($grant, $episode ?? $this->currentEpisode($grant));
                 $retainedWait = $drain !== null && $reason !== 'drain_pause:'.$drain ? 'drain_pause:'.$drain : null;
                 $grant->update(['paused_at' => now(), 'pause_reason' => $reason, 'wait_reason' => $retainedWait]);
+                $binding = $reason === 'uncertain_action' ? app(CampaignUncertaintyResume::class)->binding(
+                    $grant, $episode, $agent ?? ($episode ? Agent::find($episode->agent_id) : null),
+                ) : [];
                 $this->event($grant, $episode, 'pause', ['reason' => $reason, 'start_credits' => $episode?->start_credits, 'limits' => $grant->limits]
+                    + $binding + ($resetId === null ? [] : ['reset_id' => $resetId]));
+            } elseif ($grant->pause_reason === 'uncertain_action' && $reason === 'operator_pause') {
+                $grant->update(['pause_reason' => $reason]);
+                $this->event($grant, $episode, 'pause', ['reason' => $reason]
                     + ($resetId === null ? [] : ['reset_id' => $resetId]));
             }
             $this->stopRuns($grant);
         });
+    }
+
+    public function rememberUncertaintyResolution(ShipAction $action): void
+    {
+        app(CampaignUncertaintyResume::class)->remember($action);
+    }
+
+    public function retryUncertaintyResumes(int $deadline): void
+    {
+        app(CampaignUncertaintyResume::class)->retry($deadline);
+    }
+
+    public function clearUncertaintyPause(int $pauseEventId, int $deadline): bool
+    {
+        return config('gameplay.auto_reconcile') && app(CampaignUncertaintyResume::class)->clear($pauseEventId, $deadline);
     }
 
     /** Reconcile only after committing authority changes. This method never sets a budget hold. */

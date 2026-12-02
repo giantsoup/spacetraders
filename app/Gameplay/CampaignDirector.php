@@ -1612,10 +1612,12 @@ class CampaignDirector
     {
         $data = DB::table('game_runtime')->where('key', 'reset_schedule:'.hash('sha256', SpaceTradersClient::BASE_URL))->value('value');
 
-        return self::verifiedSchedule(is_string($data) ? json_decode($data, true) : null);
+        $schedule = is_string($data) ? json_decode($data, true) : null;
+
+        return self::verifiedSchedule(is_array($schedule) ? $schedule : null);
     }
 
-    private static function verifiedSchedule(?array $schedule): ?array
+    public static function verifiedSchedule(?array $schedule): ?array
     {
         if (! is_string($schedule['reset_id'] ?? null) || ! is_string($schedule['next_reset'] ?? null)
             || ! preg_match('/^\d{4}-\d{2}-\d{2}(?:T.+)?$/D', $schedule['reset_id'])) {
@@ -2109,8 +2111,15 @@ class CampaignDirector
                 $handoff = $run->campaign_episode_id && ($run->state->value === 'blocked' || $freshness || $run->stop_requested_at
                     || ($reason && empty($run->plan['sell_only'])) || ($draining !== null && empty($run->plan['sell_only']))
                     || (! $settling && app(CampaignSafety::class)->windDown($episode) && empty($run->plan['sell_only'])));
+                $cleanup = ($run->totals['position_phase'] ?? null) === 'cleanup' && ! $run->stop_requested_at && $grant->available() && ! $reason
+                    && app(CampaignSafety::class)->canContinuePositionCleanup($run, $agent);
+                if ($cleanup) {
+                    $remainingRuns->push($run);
+
+                    continue;
+                }
                 if ($handoff) {
-                    if ($run->state->value === 'blocked' && ! $freshness && $run->strategy === 'scout' && ! empty($run->plan['one_way']) && in_array($run->ship_symbol, $poolProbeSymbols, true)) {
+                    if (empty($run->totals['transport_presend']) && $run->state->value === 'blocked' && ! $freshness && $run->strategy === 'scout' && ! empty($run->plan['one_way']) && in_array($run->ship_symbol, $poolProbeSymbols, true)) {
                         if (isset(CampaignMesh::policy($episode)['saturation'])) {
                             if (CampaignMesh::dispatchFailure($run->blocked_reason ?? '')
                                 && ! ShipAction::where('automation_run_id', $run->id)->whereIn('state', ['pending', 'sending', 'uncertain'])->exists()) {
@@ -2422,6 +2431,11 @@ class CampaignDirector
 
                     return;
                 } catch (GameException $exception) {
+                    if ($exception instanceof RequestDeferred && $exception->delaySource === 'transport_cooldown') {
+                        $this->wait($grant, 'awaiting_run_start');
+
+                        return;
+                    }
                     if ($activity['strategy'] === 'trade' && $localEarn) {
                         $this->localSummary['end'] = 'closed_stop';
                         $considered[] = $activity + ['rejected' => $exception->getMessage()];
@@ -2614,10 +2628,10 @@ class CampaignDirector
         if (! $pool && AutomationRun::where('active_agent_id', $agent->id)->where('reset_id', $episode->reset_id)->where(fn ($query) => $query->where('campaign_episode_id', $episode->id)->orWhereIn('ship_symbol', $fleet->symbols($episode)))->exists()) {
             return false;
         }
-        $busy = $pool ? $this->busyShips($agent, $episode) : [];
+        $busy = $pool ? $this->busyShips($agent, $episode) : app(PositionCleanup::class)->holds($agent)->pluck('ship_symbol')->all();
         $run = AutomationRun::where('campaign_episode_id', $episode->id)->where('agent_id', $agent->id)->where('state', 'preview')->whereNull('plan->mesh_work')
             ->when($settlementOnly, fn ($query) => $query->where('plan->sell_only', true))
-            ->when($pool && $busy !== [], fn ($query) => $query->whereNotIn('ship_symbol', $busy))
+            ->when($busy !== [], fn ($query) => $query->whereNotIn('ship_symbol', $busy))
             ->latest('id')->first();
         if (! $run) {
             return false;
@@ -2628,6 +2642,9 @@ class CampaignDirector
             $this->localRunIdBefore = (int) AutomationRun::where('agent_id', $agent->id)->max('id');
         }
         try {
+            if (! empty($run->plan['sell_only'])) {
+                app(RequestBudget::class)->requireTransportAvailable();
+            }
             if ($localEarn) {
                 app(CampaignTrade::class)->recordResults($episode);
                 app(CampaignSafety::class)->check($run, $agent);
@@ -2658,7 +2675,9 @@ class CampaignDirector
             $this->decision($grant, $episode, $agent, [], $run->strategy, $run->id);
         } catch (GameException $exception) {
             $rejection = [['strategy' => $run->strategy, 'rejected' => $exception->getMessage()]];
-            if ($localEarn && $this->pauseForLocalStartFailure($grant, $episode, $agent, $exception, $run->ship_symbol)) {
+            if ($exception instanceof RequestDeferred && $exception->delaySource === 'transport_cooldown' && $exception->retryAfter > 0) {
+                $this->wait($grant, 'awaiting_run_start');
+            } elseif ($localEarn && $this->pauseForLocalStartFailure($grant, $episode, $agent, $exception, $run->ship_symbol)) {
                 $this->localSummary['end'] = 'closed_stop';
                 $this->decision($grant, $episode, $agent, $rejection, 'local_stopped');
             } elseif ($exception->retryAfter > 0) {
@@ -3530,7 +3549,7 @@ class CampaignDirector
         return null;
     }
 
-    /** @return list<string> Ships with an active run or a pending/sending action. */
+    /** @return list<string> Ships occupied by a run, an action, or outstanding DRIFT cleanup. */
     private function busyShips(Agent $agent, CampaignEpisode $episode): array
     {
         $busy = AutomationRun::where('active_agent_id', $agent->id)->where('reset_id', $episode->reset_id)->pluck('ship_symbol')->all();
@@ -3541,7 +3560,7 @@ class CampaignDirector
             }
         }
 
-        return array_values(array_unique($busy));
+        return array_values(array_unique([...$busy, ...app(PositionCleanup::class)->holds($agent)->pluck('ship_symbol')]));
     }
 
     /** @param list<string> $busyShips */
@@ -4301,6 +4320,9 @@ class CampaignDirector
     {
         $mesh = isset(CampaignMesh::policy($episode)['saturation']);
         $settlementOnly = app(CampaignRecovery::class)->settlementOnly($episode, $draining || $settlementOnly);
+        if (collect($recovery['ships'])->contains(fn ($ship) => ($ship['cargo']['units'] ?? 0) > 0)) {
+            app(RequestBudget::class)->requireTransportAvailable();
+        }
         $missingCargoEvidence = ! $recovery['commandIdentified'];
         foreach ($recovery['ships'] as $ship) {
             $units = $ship['cargo']['units'] ?? null;
@@ -4337,7 +4359,9 @@ class CampaignDirector
             $episode->update(['state' => $state]);
             $attemptLimit = max(1, (int) config('gameplay.campaign_recovery_attempts', 5));
             $attempts = AutomationRun::where('campaign_episode_id', $episode->id)->where('ship_symbol', $ship['symbol'])->where('strategy', 'sell_aboard')
-                ->where('started_at', '>=', CarbonImmutable::parse($state['recovery_attempts_since'][$ship['symbol']]))->latest('id')->limit($attemptLimit)->get();
+                ->where('started_at', '>=', CarbonImmutable::parse($state['recovery_attempts_since'][$ship['symbol']]))
+                ->whereRaw("(coalesce(json_extract(totals, '$.transport_presend'), 0) != 1 OR coalesce(json_extract(totals, '$.sale_proceeds'), 0) > 0 OR coalesce(json_extract(totals, '$.credit_delta'), 0) > 0)")
+                ->latest('id')->limit($attemptLimit)->get();
             $fruitless = $attempts->takeWhile(fn ($run) => in_array($run->state->value, ['stopped', 'blocked'], true)
                 && ($run->totals['sale_proceeds'] ?? 0) <= 0 && ($run->totals['credit_delta'] ?? 0) <= 0)->count();
             if ($fruitless >= $attemptLimit) {

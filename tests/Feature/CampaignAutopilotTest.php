@@ -5,6 +5,8 @@ namespace Tests\Feature;
 use App\Gameplay\AgentRegistration;
 use App\Gameplay\AgentSynchronizer;
 use App\Gameplay\AutomationRunner;
+use App\Gameplay\AutoReconcile;
+use App\Gameplay\Bridge\BridgeActions;
 use App\Gameplay\CampaignControl;
 use App\Gameplay\CampaignDirector;
 use App\Gameplay\CampaignFleet;
@@ -16,16 +18,19 @@ use App\Gameplay\CampaignReport;
 use App\Gameplay\CampaignSafety;
 use App\Gameplay\CampaignStatus;
 use App\Gameplay\CampaignTrade;
+use App\Gameplay\CampaignUncertaintyResume;
 use App\Gameplay\CommandRules;
 use App\Gameplay\ContractPlanner;
 use App\Gameplay\CreditAccounting;
 use App\Gameplay\CycleAccounting;
+use App\Gameplay\DeploymentGate;
 use App\Gameplay\DirectorAgentLockTimeout;
 use App\Gameplay\Engine\EngineHost;
 use App\Gameplay\EngineGate;
 use App\Gameplay\FuelPlanner;
 use App\Gameplay\GameException;
 use App\Gameplay\HostLock;
+use App\Gameplay\LockContention;
 use App\Gameplay\MiningPlanner;
 use App\Gameplay\OperationPlanner;
 use App\Gameplay\OpportunityAssessor;
@@ -34,6 +39,7 @@ use App\Gameplay\RequestBudget;
 use App\Gameplay\RequestDeferred;
 use App\Gameplay\ShipCommandExecutor;
 use App\Gameplay\SpaceTradersApi;
+use App\Gameplay\TraderAssigner;
 use App\Jobs\ExecuteShipCommand;
 use App\Models\Agent;
 use App\Models\AutomationRun;
@@ -49,13 +55,17 @@ use App\Models\ShipAction;
 use App\Models\User;
 use App\Services\SpaceTradersClient;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Factory;
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use Symfony\Component\Yaml\Yaml;
+use Tests\Support\CampaignBridgeFixture;
 use Tests\Support\EngineFixture;
 use Tests\Support\FakeEngineHost;
 use Tests\Support\FakeSpaceTraders;
@@ -1962,6 +1972,676 @@ class CampaignAutopilotTest extends TestCase
         return ['stale' => [3601], 'fresh' => [60], 'missing' => [null]];
     }
 
+    public function test_director_uncertainty_pause_resumes_after_real_authoritative_settlement(): void
+    {
+        $grant = $this->approve();
+        $this->tick();
+        $orbit = $this->loseStationaryResponse();
+        $this->tick();
+        $pause = CampaignEvent::where('campaign_grant_id', $grant->id)->where('kind', 'pause')->sole();
+        $this->assertSame('uncertain_action', $grant->fresh()->pause_reason);
+        $this->assertSame($orbit->id, $pause->data['uncertainty']['action_id']);
+        $this->assertSame('confirmed', app(AutoReconcile::class)->run($orbit->fresh())['status']);
+        $this->assertNotNull($grant->fresh()->paused_at);
+        app(AutoReconcile::class)->dispatch();
+
+        $this->assertNull($grant->fresh()->paused_at);
+        $resume = CampaignEvent::where('campaign_grant_id', $grant->id)->where('kind', 'resume')->sole();
+        $this->assertTrue($resume->data['auto']);
+        $this->assertSame($pause->id, $resume->data['pause_event_id']);
+    }
+
+    public function test_health_sweep_binds_a_pinned_arm_and_waits_for_retirement_after_engine_restart(): void
+    {
+        $grant = $this->tradeGrant();
+        $run = AutomationRun::whereNotNull('active_agent_id')->sole();
+        $arm = $this->approveUndirectedArm($grant);
+        $lost = $this->loseStationaryResponse($arm->arm()['ship']);
+        app(CampaignHealth::class)->evaluateKillSwitch();
+        $pause = CampaignEvent::where('campaign_grant_id', $arm->id)->where('kind', 'pause')->sole();
+        $this->assertSame($lost->id, $pause->data['uncertainty']['action_id']);
+        $this->assertNull($pause->data['uncertainty']['episode_id']);
+        $this->assertNotNull($run->fresh()->stop_requested_at);
+        app(EngineGate::class)->close();
+        EngineFixture::healthy();
+
+        $recovery = app(AutoReconcile::class);
+        $this->assertSame('confirmed', $recovery->run($lost->fresh())['status']);
+        $recovery->dispatch();
+        $this->assertNotNull($grant->fresh()->paused_at);
+        $this->assertSame('pending', $this->resumeStatus($pause));
+        app(AutomationRunner::class)->advance($run->id);
+        $this->assertNull($run->fresh()->active_agent_id);
+        $this->assertSame('stopped', $run->fresh()->state->value);
+
+        $this->travel(6)->seconds();
+        $recovery->dispatch();
+        $this->assertNull($grant->fresh()->paused_at);
+        $this->assertNull($arm->fresh()->paused_at);
+        $this->assertSame('consumed', $this->resumeStatus($pause));
+        $this->assertDatabaseMissing('campaign_episodes', ['campaign_grant_id' => $arm->id]);
+    }
+
+    #[TestWith(['Bridge Pause'])]
+    #[TestWith(['primary CLI'])]
+    #[TestWith(['arm CLI'])]
+    #[TestWith(['primary already paused'])]
+    #[TestWith(['status POST'])]
+    #[TestWith(['Bridge primary Resume'])]
+    #[TestWith(['refused Bridge primary Resume'])]
+    public function test_operator_authority_can_win_after_settlement_before_arm_resume(string $entry): void
+    {
+        $grant = $this->approve();
+        $this->tick();
+        $arm = $this->approveUndirectedArm($grant);
+        $primaryPaused = $entry === 'primary already paused';
+        $primaryResume = str_contains($entry, 'Bridge primary Resume');
+        if ($primaryPaused || $primaryResume) {
+            app(CampaignControl::class)->pausePrimary($grant);
+        }
+        $lost = $this->loseStationaryResponse($arm->arm()['ship']);
+        app(CampaignHealth::class)->evaluateKillSwitch();
+        $pause = CampaignEvent::where('campaign_grant_id', $arm->id)->where('kind', 'pause')->sole();
+        $this->assertSame('confirmed', app(AutoReconcile::class)->run($lost->fresh())['status']);
+        $this->assertSame('pending', $this->resumeStatus($pause));
+        if ($primaryResume) {
+            $lost->fresh()->update(['review_required' => true]);
+        }
+        $this->actingAs($this->user);
+        config(['gameplay.operator_id' => $this->user->id]);
+        if ($primaryPaused) {
+            app(AutoReconcile::class)->dispatch();
+            $this->assertSame('operator_pause', $grant->fresh()->pause_reason);
+            $this->assertSame('uncertain_action', $arm->fresh()->pause_reason);
+            $this->assertSame('authority_blocked', $this->resumeStatus($pause));
+
+            return;
+        }
+        if ($entry === 'status POST') {
+            $this->post(route('campaign.pause'), ['agent' => $this->agent->name])->assertSessionHasNoErrors()->assertRedirect();
+        } elseif ($entry === 'primary CLI') {
+            $this->artisan('campaign:pause', ['--agent' => $this->agent->name])->assertSuccessful();
+        } elseif ($entry === 'arm CLI') {
+            $this->artisan('campaign:arm-pause', ['--grant' => $arm->id])->assertSuccessful();
+        } else {
+            $kind = $entry === 'Bridge Pause' ? 'fleet_pause' : 'primary_resume';
+            $review = app(BridgeActions::class)->reviews($this->user->id, $this->agent->name, $kind)[$kind];
+            $refused = $entry === 'refused Bridge primary Resume';
+            $response = $this->post($review['action'], ['agent' => $this->agent->name, 'reset_id' => $review['reset_id'],
+                'intent' => $review['intent'], 'expected' => $refused ? [] : (array) $review['expected']]);
+            if ($refused) {
+                $response->assertSessionHasErrors('bridge');
+                $this->assertSame('pending', $this->resumeStatus($pause));
+
+                return;
+            }
+            $response->assertSessionHasNoErrors()->assertRedirect();
+        }
+
+        if ($entry === 'Bridge primary Resume') {
+            $this->assertNull($grant->fresh()->paused_at);
+            $this->assertSame('consumed', $this->resumeStatus($pause));
+            $this->assertSame('uncertain_action', $arm->fresh()->pause_reason);
+            $executor = app(ShipCommandExecutor::class);
+            $executor->reconcile($this->agent, $lost->fresh());
+            $executor->acknowledgeUncertain($this->agent, $lost->fresh(), 'Reviewed the linked arm hold.');
+        } else {
+            $this->assertSame('operator_pause', $arm->fresh()->pause_reason);
+        }
+        app(AutoReconcile::class)->dispatch();
+        $this->assertNotNull($arm->fresh()->paused_at);
+        $this->assertDatabaseMissing('campaign_events', ['kind' => 'resume', 'campaign_grant_id' => $arm->id]);
+    }
+
+    public function test_closed_engine_keeps_pending_resume_even_after_results_derivation(): void
+    {
+        $grant = $this->approve();
+        $this->tick();
+        $lost = $this->loseStationaryResponse();
+        $this->tick();
+        $this->assertSame('confirmed', app(AutoReconcile::class)->run($lost->fresh())['status']);
+        $pause = CampaignEvent::where('campaign_grant_id', $grant->id)->where('kind', 'pause')->sole();
+        $this->app->instance(CampaignTrade::class, new class extends CampaignTrade
+        {
+            public function withResultSnapshot(callable $read): mixed
+            {
+                $snapshot = parent::withResultSnapshot($read);
+                app(EngineGate::class)->close();
+
+                return $snapshot;
+            }
+        });
+
+        app(AutoReconcile::class)->dispatch();
+
+        $this->assertSame('uncertain_action', $grant->fresh()->pause_reason);
+        $this->assertSame('pending', $this->resumeStatus($pause));
+        $this->assertDatabaseMissing('campaign_events', ['kind' => 'resume', 'campaign_grant_id' => $grant->id]);
+    }
+
+    public function test_fourth_real_auto_resume_within_six_hours_requires_operator_review(): void
+    {
+        $grant = $this->approve();
+        $this->tick();
+        for ($attempt = 1; $attempt <= 4; $attempt++) {
+            $lost = $this->loseStationaryResponse(command: $attempt % 2 === 1 ? 'orbit' : 'dock');
+            $this->tick();
+            $this->assertSame('uncertain_action', $grant->fresh()->pause_reason);
+            $this->assertSame('confirmed', app(AutoReconcile::class)->run($lost->fresh())['status']);
+            app(AutoReconcile::class)->dispatch();
+            $this->travel(31)->seconds();
+            LocalEngine::whereKey(1)->update(['heartbeat_at' => now()]);
+        }
+
+        $this->assertSame(3, CampaignEvent::where('campaign_grant_id', $grant->id)->where('kind', 'resume')->where('data->auto', true)->count());
+        $pause = CampaignEvent::where('campaign_grant_id', $grant->id)->where('kind', 'pause')->latest('id')->firstOrFail();
+        $this->assertSame('resume_limit', $this->resumeStatus($pause));
+        $this->assertSame('uncertain_action', $grant->fresh()->pause_reason);
+    }
+
+    #[TestWith(['null balance', 'pending'])]
+    #[TestWith(['draining', 'pending'])]
+    #[TestWith(['transport cooldown', 'pending'])]
+    #[TestWith(['expired grant', 'authority_blocked'])]
+    #[TestWith(['reset mismatch', 'authority_blocked'])]
+    #[TestWith(['unrelated authority event', 'authority_blocked'])]
+    public function test_resume_rechecks_live_authority_and_busy_evidence(string $change, string $disposition): void
+    {
+        $revision = app(CampaignPlaybook::class)->import($this->body());
+        $grant = app(CampaignControl::class)->approve($revision, $this->user, now()->addMinutes(5)->toImmutable());
+        $this->tick();
+        $lost = $this->loseStationaryResponse();
+        $this->tick();
+        $this->assertSame('confirmed', app(AutoReconcile::class)->run($lost->fresh())['status']);
+        $pause = CampaignEvent::where('campaign_grant_id', $grant->id)->where('kind', 'pause')->sole();
+
+        match ($change) {
+            'null balance' => $this->agent->update(['credits' => null]),
+            'draining' => app(RequestBudget::class)->drainAgent($this->agent->name, true, $this->agent->reset_id),
+            'transport cooldown' => app(RequestBudget::class)->observeTransportFailure(),
+            'expired grant' => $this->travelTo($grant->expires_at->addSecond()),
+            'reset mismatch' => DB::table('game_runtime')->where('key', 'reset_schedule:'.hash('sha256', SpaceTradersClient::BASE_URL))
+                ->update(['value' => json_encode(['reset_id' => now()->subDay()->toDateString(), 'next_reset' => now()->addDays(5)->toIso8601String()])]),
+            'unrelated authority event' => app(CampaignControl::class)->event($grant, null, 'drain_pause', ['reason' => 'operator']),
+        };
+        LocalEngine::whereKey(1)->update(['heartbeat_at' => now()]);
+        app(AutoReconcile::class)->dispatch();
+
+        $this->assertNotNull($grant->fresh()->paused_at);
+        $this->assertSame($disposition, $this->resumeStatus($pause));
+        $this->assertDatabaseMissing('campaign_events', ['kind' => 'resume', 'campaign_grant_id' => $grant->id]);
+    }
+
+    #[TestWith(['episode reset', false])]
+    #[TestWith(['verified schedule', true])]
+    #[TestWith(['grant expiry', false])]
+    #[TestWith(['primary expiry', true])]
+    #[TestWith(['candidate expiry', false])]
+    #[TestWith(['candidate expiry', true])]
+    public function test_resume_rolls_back_when_an_authority_cutoff_passes_during_finalization(string $cutoff, bool $eventStaged): void
+    {
+        $boundary = now()->addSeconds(40)->startOfSecond();
+        $revision = app(CampaignPlaybook::class)->import($this->body());
+        $primary = app(CampaignControl::class)->approve($revision, $this->user,
+            in_array($cutoff, ['grant expiry', 'primary expiry'], true) ? $boundary->toImmutable() : null);
+        $this->tick();
+        $grant = $cutoff === 'primary expiry' ? $this->approveUndirectedArm($primary) : $primary;
+        $episode = CampaignEpisode::where('campaign_grant_id', $primary->id)->sole();
+        $lost = $this->loseStationaryResponse($grant->arm()['ship'] ?? 'LOCAL-1');
+        app(CampaignControl::class)->pause($grant, 'uncertain_action', $grant->arm() ? null : $episode, agent: $this->agent);
+        $pause = CampaignEvent::where('campaign_grant_id', $grant->id)->where('kind', 'pause')->sole();
+        $this->assertSame('confirmed', app(AutoReconcile::class)->run($lost->fresh())['status']);
+        $candidate = DB::table('game_runtime')->where('key', 'auto_reconcile:resume:'.$pause->id);
+        if ($cutoff === 'episode reset') {
+            $episode->update(['next_reset_at' => $boundary]);
+        } elseif ($cutoff === 'verified schedule') {
+            DB::table('game_runtime')->where('key', 'reset_schedule:'.hash('sha256', SpaceTradersClient::BASE_URL))
+                ->update(['value->next_reset' => $boundary->toIso8601String()]);
+        } elseif ($cutoff === 'candidate expiry') {
+            $candidate->update(['value->expires_at' => $boundary->timestamp]);
+        }
+        $pausedGrant = $grant->fresh()->getRawOriginal();
+        $pendingCandidate = json_decode($candidate->value('value'), true, flags: JSON_THROW_ON_ERROR);
+        $retryAt = now()->addSeconds(5)->timestamp;
+
+        $reached = false;
+        $wroteResume = false;
+        DB::listen(function (QueryExecuted $query) use ($eventStaged, $boundary, &$reached, &$wroteResume) {
+            if (! in_array('resume', $query->bindings, true)) {
+                return;
+            }
+            $inserted = str_starts_with($query->sql, 'insert into "campaign_events"');
+            $wroteResume = $wroteResume || $inserted;
+            $counted = str_starts_with($query->sql, 'select count(*)') && str_contains($query->sql, '"campaign_events"');
+            if (! $reached && ($eventStaged ? $inserted : $counted)) {
+                $reached = true;
+                $this->travelTo($boundary);
+            }
+        });
+
+        app(CampaignUncertaintyResume::class)->retry(hrtime(true) + 2_000_000_000);
+
+        $this->assertTrue($reached);
+        $this->assertSame($pausedGrant, $grant->fresh()->getRawOriginal());
+        $this->assertSame($eventStaged, $wroteResume);
+        $this->assertSame(array_replace($pendingCandidate, ['next_eligible_at' => $retryAt]),
+            json_decode($candidate->value('value'), true, flags: JSON_THROW_ON_ERROR));
+        $this->assertDatabaseMissing('campaign_events', ['kind' => 'resume', 'campaign_grant_id' => $grant->id]);
+    }
+
+    public function test_resume_queue_filters_out_scalar_rows(): void
+    {
+        $row = ['key' => 'auto_reconcile:resume:0', 'value' => '42'];
+        DB::table('game_runtime')->insert($row);
+
+        app(CampaignUncertaintyResume::class)->retry(hrtime(true) + 2_000_000_000);
+
+        $this->assertDatabaseHas('game_runtime', $row);
+    }
+
+    #[TestWith(['net'])]
+    #[TestWith(['consecutive'])]
+    public function test_durable_resume_harvests_just_retired_losses_before_applying_its_loss_caps(string $threshold): void
+    {
+        $grant = $this->approve();
+        $this->tick();
+        $episode = CampaignEpisode::where('campaign_grant_id', $grant->id)->sole();
+        $ship = 'LOCAL-1';
+        if ($threshold === 'net') {
+            $grant = $this->approveUndirectedArm($grant);
+            $ship = $grant->arm()['ship'];
+            $episode = $episode->replicate()->fill(['campaign_grant_id' => $grant->id, 'state' => ['role_ships' => ['command' => $ship]]]);
+            $episode->save();
+        }
+        $runs = [];
+        foreach (range(1, $threshold === 'net' ? 1 : 2) as $attempt) {
+            $runs[] = $this->resultRun($episode, $ship, $attempt, profitable: false);
+        }
+        $lost = $this->loseStationaryResponse($threshold === 'net' ? 'LOCAL-1' : $ship);
+        if ($threshold === 'net') {
+            app(CampaignHealth::class)->evaluateKillSwitch();
+        } else {
+            $this->tick();
+        }
+        $pause = CampaignEvent::where('campaign_grant_id', $grant->id)->where('kind', 'pause')->sole();
+        $this->assertSame('confirmed', app(AutoReconcile::class)->run($lost->fresh())['status']);
+        foreach ($runs as $run) {
+            app(AutomationRunner::class)->finishStop($run, 'Cargo receipt settled before the authority review.');
+        }
+        $this->assertDatabaseMissing('campaign_events', ['kind' => 'load_result', 'campaign_episode_id' => $episode->id]);
+        $key = 'campaign-results-'.$episode->id;
+        $lock = fopen(config('gameplay.lock_path').'/'.hash('sha256', $key).'.lock', 'c');
+        $this->assertTrue(flock($lock, LOCK_EX | LOCK_NB));
+        try {
+            app(AutoReconcile::class)->dispatch();
+            $this->assertSame('pending', $this->resumeStatus($pause));
+            $this->assertDatabaseMissing('campaign_events', ['kind' => 'load_result', 'campaign_episode_id' => $episode->id]);
+        } finally {
+            fclose($lock);
+        }
+        $this->travel(6)->seconds();
+        app(AutoReconcile::class)->dispatch();
+        $this->assertSame('review_blocked', $this->resumeStatus($pause));
+        $this->assertSame('uncertain_action', $grant->fresh()->pause_reason);
+        $this->assertSame(count($runs), CampaignEvent::where('campaign_episode_id', $episode->id)->where('kind', 'load_result')->count());
+    }
+
+    public function test_targeted_harvest_omits_later_canary_until_complete_full_harvest(): void
+    {
+        $grant = $this->approve();
+        $this->tick();
+        $episode = CampaignEpisode::where('campaign_grant_id', $grant->id)->sole();
+        $lost = $this->loseStationaryResponse();
+        $this->tick();
+        $this->assertSame('confirmed', app(AutoReconcile::class)->run($lost->fresh())['status']);
+        for ($number = 1; $number <= 13; $number++) {
+            $run = $this->resultRun($episode, 'LOCAL-1', $number, profitable: true);
+            app(AutomationRunner::class)->finishStop($run, 'Settled the fixture route.');
+        }
+        $canary = $run->fresh();
+        $canary->update(['state' => 'completed', 'plan' => ['canary_family' => 'J59', 'legs' => [[
+            'source' => 'X1-TEST-ROCK', 'buyer' => 'X1-TEST-PORT', 'good' => 'IRON_ORE', 'approvedUnits' => 10,
+        ]]], 'totals' => array_replace($canary->totals, ['leg_purchased' => [10], 'leg_sold' => [10], 'leg_purchase_cost' => [100], 'leg_sale_proceeds' => [400]])]);
+        $assigner = app(TraderAssigner::class);
+        $assigner->transitionCanary($this->agent, 'J59', 'eligible');
+        $assigner->transitionCanary($this->agent, 'J59', 'canary_in_flight', $canary->id);
+
+        app(AutoReconcile::class)->dispatch();
+        $this->assertNotNull($grant->fresh()->paused_at);
+        $this->assertSame(12, CampaignEvent::where('campaign_episode_id', $episode->id)->where('kind', 'load_result')->count());
+        $this->assertSame('canary_in_flight', $assigner->canaryState($this->agent, 'J59')['state']);
+        app(CampaignTrade::class)->recordResults($episode);
+        $this->assertSame('passed', $assigner->canaryState($this->agent, 'J59')['state']);
+        app(AutoReconcile::class)->dispatch();
+        $this->assertNull($grant->fresh()->paused_at);
+        $this->assertSame(13, CampaignEvent::where('campaign_episode_id', $episode->id)->where('kind', 'load_result')->count());
+    }
+
+    private function resultRun(CampaignEpisode $episode, string $ship, int $sequence, bool $profitable): AutomationRun
+    {
+        return AutomationRun::create(['agent_id' => $this->agent->id, 'reset_id' => $this->agent->reset_id,
+            'campaign_episode_id' => $episode->id, 'ship_symbol' => $ship, 'strategy' => 'trade', 'state' => 'stopping',
+            'started_at' => now()->subMinutes($sequence), 'expires_at' => now()->addMinutes(5),
+            'plan' => ['symbol' => 'IRON_ORE', 'site' => 'X1-TEST-ROCK', 'market' => 'X1-TEST-PORT'],
+            'totals' => ['credit_delta' => $profitable ? 300 : -59000, 'purchased' => ['IRON_ORE' => 10], 'sold' => ['IRON_ORE' => 10],
+                'purchase_cost' => $profitable ? 100 : 60000, 'sale_proceeds' => $profitable ? 400 : 1000]]);
+    }
+
+    public function test_retained_recovery_waits_when_cooldown_starts_at_locked_run_admission(): void
+    {
+        $grant = $this->approve();
+        $this->tick();
+        $episode = CampaignEpisode::where('campaign_grant_id', $grant->id)->sole();
+        $this->editWorld(function (array &$world) {
+            $world['ships'][0]['cargo'] = ['capacity' => 40, 'units' => 3, 'inventory' => [['symbol' => 'IRON_ORE', 'units' => 3]]];
+        });
+        app(AgentSynchronizer::class)->sync($this->agent, false);
+        $preview = app(AutomationRunner::class)->previewRecovery($this->agent, 'LOCAL-1', 'X1-TEST-ROCK',
+            ['reserve' => $grant->limits['reserve_credits'], 'max_spend' => 100, 'max_loss' => 100, 'max_fuel' => 100,
+                'minutes' => 15, 'cycles' => 1], $episode);
+        $budget = new class extends RequestBudget
+        {
+            protected function now(): float
+            {
+                return (float) now()->timestamp;
+            }
+        };
+        $this->app->instance(RequestBudget::class, $budget);
+        $runner = $this->app->make(RetainedRecoveryStartBoundary::class);
+        $this->app->instance(AutomationRunner::class, $runner);
+        $this->tick();
+        $this->assertGreaterThan(0, $runner->retryAfter);
+        $this->assertSame('awaiting_run_start', $grant->fresh()->wait_reason);
+        $this->assertSame('preview', $preview->fresh()->state->value);
+        $this->assertNull($preview->fresh()->started_at);
+
+        $this->tick();
+
+        $this->assertSame('running', $preview->fresh()->state->value);
+        $this->assertSame('sell_aboard', $preview->strategy);
+        $this->assertNull($grant->fresh()->paused_at);
+    }
+
+    public function test_operator_reconciliation_wins_after_bundle_reads_and_before_commit(): void
+    {
+        $grant = $this->approve();
+        $this->tick();
+        $action = $this->loseStationaryResponse();
+        $this->tick();
+        $this->app->instance(DeploymentGate::class, new class($this->agent, $action) extends DeploymentGate
+        {
+            private int $admissions = 0;
+
+            public function __construct(private Agent $agent, private ShipAction $action) {}
+
+            public function admitRecovery(callable $work): mixed
+            {
+                if (++$this->admissions === 2) {
+                    app(ShipCommandExecutor::class)->reconcile($this->agent, $this->action);
+                }
+
+                return parent::admitRecovery($work);
+            }
+        });
+
+        $this->assertSame('deferred', app(AutoReconcile::class)->run($action->fresh())['status']);
+        $this->assertSame('confirmed', $action->fresh()->state->value);
+        $this->assertArrayHasKey('reconciled_at', $action->fresh()->outcome);
+        $this->assertArrayNotHasKey('auto_reconcile', $action->fresh()->outcome);
+        $this->assertSame('uncertain_action', $grant->fresh()->pause_reason);
+        $this->assertDatabaseMissing('campaign_events', ['kind' => 'resume', 'campaign_grant_id' => $grant->id]);
+    }
+
+    public function test_failed_grant_harvest_does_not_prevent_processing_the_next_resume_candidate(): void
+    {
+        $grant = $this->approve();
+        $this->tick();
+        $arm = $this->approveUndirectedArm($grant);
+        $action = $this->loseStationaryResponse();
+        app(CampaignHealth::class)->evaluateKillSwitch();
+        $this->assertSame('confirmed', app(AutoReconcile::class)->run($action->fresh())['status']);
+        $this->app->instance(CampaignTrade::class, new class extends CampaignTrade
+        {
+            private bool $fail = true;
+
+            public function withResultSnapshot(callable $read): mixed
+            {
+                if ($this->fail) {
+                    $this->fail = false;
+                    throw new \RuntimeException('Simulated read failure.');
+                }
+
+                return parent::withResultSnapshot($read);
+            }
+        });
+        $pending = fn (CampaignGrant $target) => DB::table('game_runtime')->where('key', 'like', 'auto_reconcile:resume:%')
+            ->where('value->grant_id', $target->id)->value('value->next_eligible_at');
+
+        app(AutoReconcile::class)->dispatch();
+
+        $this->assertSame(now()->addSeconds(30)->timestamp, $pending($grant));
+        $this->assertSame(now()->addSeconds(5)->timestamp, $pending($arm));
+        $this->travel(31)->seconds();
+        LocalEngine::whereKey(1)->update(['heartbeat_at' => now()]);
+        app(AutoReconcile::class)->dispatch();
+        $this->travel(6)->seconds();
+        app(AutoReconcile::class)->dispatch();
+        $this->assertNull($grant->fresh()->paused_at);
+        $this->assertNull($arm->fresh()->paused_at);
+    }
+
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function test_retry_metadata_write_failure_does_not_prevent_the_next_candidate_from_resuming(bool $contention): void
+    {
+        $grant = $this->approve();
+        $this->tick();
+        $action = $this->loseStationaryResponse();
+        $this->tick();
+        $this->assertSame('confirmed', app(AutoReconcile::class)->run($action->fresh())['status']);
+        $pause = CampaignEvent::where('campaign_grant_id', $grant->id)->where('kind', 'pause')->sole();
+        $firstKey = 'auto_reconcile:resume:0';
+        $firstAgent = $this->agent->id + 1;
+        $first = ['pause_event_id' => 0, 'agent_id' => $firstAgent, 'status' => 'pending',
+            'next_eligible_at' => now()->subSecond()->timestamp, 'expires_at' => now()->addMinute()->timestamp];
+        DB::table('game_runtime')->insert(['key' => $firstKey, 'value' => json_encode($first, JSON_THROW_ON_ERROR)]);
+        DB::unprepared("CREATE TRIGGER reject_candidate_retry BEFORE UPDATE ON game_runtime
+            WHEN OLD.key = 'auto_reconcile:resume:0' BEGIN SELECT RAISE(ABORT, 'fixture retry write failure'); END");
+        $locks = new class('agent-'.$firstAgent, $contention) extends HostLock
+        {
+            public bool $reached = false;
+
+            public function __construct(private readonly string $firstKey, private readonly bool $contention) {}
+
+            public function scoped(string $key, callable $work, float $seconds = 0): mixed
+            {
+                if ($key === $this->firstKey) {
+                    $this->reached = true;
+                    throw $this->contention ? new LockContention('Fixture agent lock contention.') : new \RuntimeException('Fixture agent lock error.');
+                }
+
+                return parent::scoped($key, $work, $seconds);
+            }
+        };
+        $this->app->instance(HostLock::class, $locks);
+        $retryWriteAttempted = false;
+        DB::connection()->beforeExecuting(function (string $sql, array $bindings) use ($firstKey, &$retryWriteAttempted) {
+            if (str_starts_with($sql, 'update "game_runtime"') && in_array($firstKey, $bindings, true)) {
+                $retryWriteAttempted = true;
+            }
+        });
+
+        app(AutoReconcile::class)->dispatch();
+
+        $this->assertTrue($locks->reached);
+        $this->assertTrue($retryWriteAttempted);
+        $this->assertSame($first['next_eligible_at'], DB::table('game_runtime')->where('key', $firstKey)->value('value->next_eligible_at'));
+        $this->assertNull($grant->fresh()->paused_at);
+        $this->assertSame('consumed', $this->resumeStatus($pause));
+    }
+
+    #[TestWith(['sale'])]
+    #[TestWith(['market'])]
+    #[TestWith(['episode'])]
+    public function test_full_harvest_revalidates_result_inputs_before_saving(string $change): void
+    {
+        $grant = $this->approve();
+        $this->tick();
+        $episode = CampaignEpisode::where('campaign_grant_id', $grant->id)->sole();
+        $run = $this->resultRun($episode, 'LOCAL-1', 1, profitable: true);
+        app(AutomationRunner::class)->finishStop($run, 'Settled the fixture sale.');
+        $sale = ShipAction::create(['key' => 'harvest-sale', 'agent_id' => $this->agent->id, 'reset_id' => $this->agent->reset_id,
+            'ship_symbol' => $run->ship_symbol, 'automation_run_id' => $run->id, 'command' => 'sell', 'origin' => 'automation',
+            'state' => 'confirmed', 'arguments' => ['symbol' => 'IRON_ORE'], 'outcome' => [], 'expires_at' => now()->addMinute()]);
+        $trade = new class(function () use ($change, $episode, $sale) {
+            match ($change) {
+                'sale' => $sale->update(['outcome->response->transaction->waypointSymbol' => 'X1-TEST-PORT']),
+                'market' => app(AgentSynchronizer::class)->observe($this->agent, 'market', 'X1-TEST-ROCK',
+                    ['tradeGoods' => [['symbol' => 'FUEL', 'purchasePrice' => 100]]]),
+                'episode' => $episode->update(['state->operator_changed' => true]),
+            };
+        }) extends CampaignTrade
+        {
+
+            public function __construct(private readonly \Closure $changed) {}
+
+            public function results(CampaignEpisode $episode): array
+            {
+                $results = parent::results($episode);
+                ($this->changed)();
+
+                return $results;
+            }
+        };
+
+        $trade->recordResults($episode);
+        $this->assertDatabaseMissing('campaign_events', ['kind' => 'load_result', 'data->run_id' => $run->id]);
+        app(CampaignTrade::class)->recordResults($episode);
+        $this->assertSame(1, CampaignEvent::where('kind', 'load_result')->where('data->run_id', $run->id)->count());
+    }
+
+    private function loseStationaryResponse(string $ship = 'LOCAL-1', string $command = 'orbit'): ShipAction
+    {
+        $executor = app(ShipCommandExecutor::class);
+        $action = $executor->preview($this->agent, $ship, $command, [], 'lost-stationary-'.ShipAction::count());
+        $executor->approve($this->agent, $action);
+        $this->editWorld(fn (array &$world) => $world['failure'] = 'timeout_after');
+        $executor->execute($action->id);
+        $this->assertSame('uncertain', $action->fresh()->state->value);
+
+        return $action;
+    }
+
+    private function approveUndirectedArm(CampaignGrant $grant): CampaignGrant
+    {
+        $ship = FakeSpaceTraders::lightHauler('LOCAL-4', 'X1-TEST-ROCK');
+        $this->editWorld(function (array &$world) use ($ship) {
+            $world['ships'] = array_values(array_filter($world['ships'], fn (array $row) => $row['symbol'] !== $ship['symbol']));
+            $world['ships'][] = $ship;
+        });
+        app(AgentSynchronizer::class)->sync($this->agent, false);
+        CampaignBridgeFixture::primary($this->user, 'OTHERFLEET', $this->agent->reset_id);
+
+        return app(CampaignControl::class)->approveArm($grant->revision(), $this->user, ['label' => 'R1', 'ship' => $ship['symbol']], now()->addHour()->toImmutable());
+    }
+
+    private function resumeStatus(CampaignEvent $pause): ?string
+    {
+        return DB::table('game_runtime')->where('key', 'auto_reconcile:resume:'.$pause->id)->value('value->status');
+    }
+
+    public function test_six_proven_unsent_recoveries_do_not_stall_the_campaign(): void
+    {
+        $listener = stream_socket_server('tcp://127.0.0.1:0');
+        $base = 'https://'.stream_socket_get_name($listener, false).'/v2';
+        fclose($listener);
+        $client = new class($base) extends SpaceTradersClient
+        {
+            public bool $offline = false;
+
+            public function __construct(private readonly string $refused) {}
+
+            protected function baseUrl(): string
+            {
+                return $this->offline ? $this->refused : self::BASE_URL;
+            }
+        };
+        $this->app->instance(SpaceTradersClient::class, $client);
+        $this->app->forgetInstance(SpaceTradersApi::class);
+        $budget = new class extends RequestBudget
+        {
+            protected function now(): float
+            {
+                return (float) now()->timestamp;
+            }
+        };
+        $this->app->instance(RequestBudget::class, $budget);
+        Http::swap(new Factory);
+        $outage = false;
+        Http::fake(function (Request $request) use (&$outage, $base) {
+            if ($outage && $request->method() === 'POST' && str_starts_with($request->url(), $base)) {
+                return null;
+            }
+
+            $response = null;
+            $this->editWorld(function (array &$world) use ($request, &$response) {
+                [$body, $status] = FakeSpaceTraders::respond($world, $request);
+                $response = Http::response($body, $status);
+            });
+
+            return $response;
+        });
+        $grant = $this->approve();
+        $this->tick();
+        $this->editWorld(function (array &$world) {
+            $world['ships'][0]['cargo'] = ['capacity' => 40, 'units' => 3, 'inventory' => [['symbol' => 'IRON_ORE', 'units' => 3]]];
+        });
+        $this->tick();
+        $executor = app(ShipCommandExecutor::class);
+        $runner = app(AutomationRunner::class);
+        for ($attempt = 1; $attempt <= 6; $attempt++) {
+            $run = AutomationRun::whereNotNull('active_agent_id')->sole();
+            $this->assertSame('sell_aboard', $run->strategy);
+            $runner->advance($run->id);
+            $intent = ShipAction::where('automation_run_id', $run->id)->where('state', 'pending')->sole();
+            $this->assertSame('sell', $intent->command);
+            $client->offline = $outage = true;
+            try {
+                $executor->execute($intent->id);
+            } finally {
+                $client->offline = $outage = false;
+            }
+            $this->assertSame('rejected', $intent->fresh()->state->value);
+            $this->assertSame('pre_send', $intent->fresh()->outcome['transport_failure']['phase']);
+            $this->assertTrue($intent->fresh()->outcome['confirmed_not_sent']);
+            $this->assertTrue($run->fresh()->totals['transport_presend']);
+            $this->assertSame('blocked', $run->fresh()->state->value);
+            // Run the handoff while cooldown is active even for the two shortest backoffs.
+            $cooldown = $budget->usage()['host']['transport_blocked_until'];
+            $this->travelTo(CarbonImmutable::createFromTimestamp((int) $cooldown - 1));
+            $grant->update(['last_directed_at' => now()->subSeconds(31)]);
+            LocalEngine::whereKey(1)->update(['heartbeat_at' => now()]);
+            app(CampaignDirector::class)->tick();
+            $this->assertSame($attempt, AutomationRun::where('strategy', 'sell_aboard')->whereNotNull('started_at')->count());
+            $this->assertNull($grant->fresh()->paused_at);
+            $this->travelTo(CarbonImmutable::createFromTimestamp((int) $cooldown + 1));
+            $grant->update(['last_directed_at' => now()->subSeconds(31)]);
+            LocalEngine::whereKey(1)->update(['heartbeat_at' => now()]);
+            $this->tick();
+            $this->assertNull($run->fresh()->active_agent_id);
+            $this->assertNull($grant->fresh()->paused_at);
+        }
+
+        $run = AutomationRun::whereNotNull('active_agent_id')->sole();
+        $runner->advance($run->id);
+        $sale = ShipAction::where('automation_run_id', $run->id)->where('command', 'sell')->sole();
+        $executor->execute($sale->id);
+        $this->assertSame('confirmed', $sale->fresh()->state->value);
+        $this->assertSame(3, $run->fresh()->totals['sold']['IRON_ORE']);
+        $this->assertCount(1, array_filter(json_decode(file_get_contents($this->file), true)['writes'],
+            fn (array $write) => str_ends_with($write['path'], '/sell')));
+    }
+
     #[DataProvider('recoveryAttemptHistory')]
     public function test_recovery_pauses_only_after_consecutive_fruitless_attempts(array $history, int $limit, bool $pauses): void
     {
@@ -1977,13 +2657,15 @@ class CampaignAutopilotTest extends TestCase
         $episode = CampaignEpisode::findOrFail($run->campaign_episode_id);
         $window = ['LOCAL-1' => now()->subMinutes(10)->toIso8601String()];
         $episode->update(['state' => array_merge($episode->state, ['recovery_since' => $window, 'recovery_attempts_since' => $window])]);
+        $totals = $run->totals;
         foreach ($history as $index => $attempt) {
             $past = $index === 0 ? $run : $run->replicate();
             $past->fill(['active_agent_id' => null, 'state' => $attempt['state'] ?? 'stopped',
                 'ship_symbol' => $attempt['ship_symbol'] ?? 'LOCAL-1',
                 'campaign_episode_id' => array_key_exists('campaign_episode_id', $attempt) ? $attempt['campaign_episode_id'] : $episode->id,
                 'started_at' => ! empty($attempt['before_window']) ? now()->subMinutes(11) : now(),
-                'totals' => array_merge($run->totals, ['sale_proceeds' => $attempt['sale_proceeds'] ?? 0, 'credit_delta' => $attempt['credit_delta'] ?? 0])])->save();
+                'totals' => array_merge($totals, ['sale_proceeds' => $attempt['sale_proceeds'] ?? 0, 'credit_delta' => $attempt['credit_delta'] ?? 0]
+                    + array_intersect_key($attempt, ['transport_presend' => true]))])->save();
         }
         $count = AutomationRun::count();
 
@@ -2045,8 +2727,12 @@ class CampaignAutopilotTest extends TestCase
     public static function recoveryAttemptHistory(): array
     {
         $four = array_fill(0, 4, []);
+        $unsent = ['state' => 'blocked', 'transport_presend' => true];
 
         return [
+            'six transport failures do not count' => [array_fill(0, 6, $unsent), 5, false],
+            'transport failures do not hide five genuine failures' => [[$unsent, [], [], $unsent, [], $unsent, [], $unsent, []], 5, true],
+            'marked run with partial sales breaks the streak' => [[...$four, $unsent + ['sale_proceeds' => 10, 'credit_delta' => -20], []], 5, false],
             'five failures pause' => [[...$four, []], 5, true],
             'four failures start the fifth' => [$four, 5, false],
             'blocked failures count' => [array_fill(0, 5, ['state' => 'blocked']), 5, true],
@@ -3927,5 +4613,23 @@ class CampaignAutopilotTest extends TestCase
         $ranked = app(CampaignTrade::class)->rank($grant, $episode, $this->agent->fresh(), Ship::where('symbol', 'LOCAL-1')->firstOrFail()->snapshot, $considered);
         $this->assertSame($key, $ranked[0]['key'] ?? null, json_encode($considered));
         $this->assertNull($grant->fresh()->paused_at);
+    }
+}
+
+final class RetainedRecoveryStartBoundary extends AutomationRunner
+{
+    public ?int $retryAfter = null;
+
+    public function startCampaign(Agent $agent, AutomationRun $run, CampaignEpisode $episode, ?float $deadline = null): AutomationRun
+    {
+        if ($this->retryAfter === null) {
+            app(RequestBudget::class)->observeTransportFailure();
+        }
+        try {
+            return parent::startCampaign($agent, $run, $episode, $deadline);
+        } catch (RequestDeferred $exception) {
+            $this->retryAfter = $exception->retryAfter;
+            throw $exception;
+        }
     }
 }

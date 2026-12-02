@@ -206,7 +206,7 @@ final class BridgeLog
             'activated' => ['Replacement playbook activated', null],
             'superseded' => ['Previous playbook replaced', null],
             'phase' => ['Campaign phase changed', self::label($data['from'] ?? null).' → '.self::label($data['to'] ?? null)],
-            'resume' => ['Work resumed', 'The next decision uses fresh state.'],
+            'resume' => [($data['auto'] ?? false) === true ? 'Work resumed automatically' : 'Work resumed', 'The next decision uses fresh state.'],
             'revoked' => ['Approval revoked', null],
             'registration' => ['Agent registered', isset($data['agent_id']) ? 'Agent #'.(int) $data['agent_id'] : null],
             'registration_intent' => ['Agent registration requested', null],

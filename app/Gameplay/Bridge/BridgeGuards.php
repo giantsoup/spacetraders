@@ -6,6 +6,7 @@ use App\Gameplay\AgentSynchronizer;
 use App\Gameplay\CampaignFleet;
 use App\Gameplay\CampaignHealth;
 use App\Gameplay\CampaignSafety;
+use App\Gameplay\PositionCleanup;
 use App\Gameplay\RequestDeferred;
 use App\Models\Agent;
 use App\Models\AutomationRun;
@@ -95,16 +96,33 @@ class BridgeGuards
     public function agentBlockers(Agent $agent): array
     {
         $safety = app(CampaignSafety::class);
-        $hasFlaggedAction = ShipAction::where('agent_id', $agent->id)->where('reset_id', $agent->reset_id)
-            ->where(fn ($query) => $query->where('state', 'uncertain')->orWhere('review_required', true))->exists();
+        $actions = ShipAction::where('agent_id', $agent->id)->where('reset_id', $agent->reset_id)
+            ->where(fn ($query) => $query->where('state', 'uncertain')->orWhere('review_required', true)
+                ->orWhere('outcome->position_cleanup_pending', true))->orderBy('id')->get();
+        $blockers = $this->positionBlockers($agent, $actions->filter(fn (ShipAction $action) => $action->outcome['position_cleanup_pending'] ?? false));
+        $hasFlaggedAction = $actions->contains(fn (ShipAction $action) => $action->state->value === 'uncertain' || $action->review_required);
         if ($hasFlaggedAction && ($safety->perShipLocksEnabled($agent) ? ($safety->uncertainCredit($agent) || $safety->creditReview($agent)) : $safety->uncertain($agent))) {
-            return [$this->blocker('uncertain_action', 'Reconcile the uncertain command on the flight deck.', $agent)];
+            $blockers[] = $this->blocker('uncertain_action', 'Reconcile the uncertain command on the flight deck.', $agent);
+
+            return $blockers;
         }
         if ($safety->unexplainedBalance($agent)) {
-            return [$this->blocker('unexplained_change', 'Review the unexplained credit change on the flight deck.', $agent)];
+            $blockers[] = $this->blocker('unexplained_change', 'Review the unexplained credit change on the flight deck.', $agent);
         }
 
-        return [];
+        return $blockers;
+    }
+
+    public function positionBlockers(Agent $agent, Collection $holds): array
+    {
+        $cleanup = app(PositionCleanup::class);
+
+        return $holds->unique('ship_symbol')->map(fn (ShipAction $hold) => [
+            'code' => 'position_cleanup_pending',
+            'message' => $cleanup->message($hold),
+            'ship' => $hold->ship_symbol,
+            'href' => route('agents.show', $agent, absolute: false).'#activity',
+        ])->values()->all();
     }
 
     public function resumeBlockers(CampaignGrant $grant, ?CampaignEpisode $episode, Agent $agent, int $net, ?BridgeArmEvidence $evidence): array

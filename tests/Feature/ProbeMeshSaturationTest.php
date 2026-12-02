@@ -42,12 +42,16 @@ use App\Models\ShipAction;
 use App\Services\SpaceTradersClient;
 use Closure;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Mockery;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use Symfony\Component\Yaml\Yaml;
 use Tests\Support\FakeSpaceTraders;
+use Tests\Support\RefusedTransport;
 use Tests\Support\SaturationFixture;
 use Tests\TestCase;
 
@@ -1684,6 +1688,52 @@ final class ProbeMeshSaturationTest extends TestCase
         $this->assertSame('X1-TEST-A', $failures['LOCAL-2']['destination']);
         $this->assertSame($scout->id, $failures['LOCAL-2']['run_id']);
         $this->assertTrue(AutomationRun::where('ship_symbol', 'LOCAL-3')->where('plan->mesh_work', 'market')->whereNotNull('started_at')->exists());
+    }
+
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function test_director_handoff_does_not_penalize_a_scout_for_a_proven_unsent_write(bool $mesh): void
+    {
+        $this->setUpSaturation(hubs: 4, seedCoverage: false, credits: 100000);
+        $this->layout(['ROCK' => [0, []], 'A' => [5, ['IRON_ORE']], 'P' => [0, []]],
+            ['LOCAL-2' => ['P', 9]]);
+        if ($mesh) {
+            $episode = $this->primary(revision: $this->meshRevision());
+        } else {
+            $body = Yaml::parseFile(base_path('campaigns/weekly-default.yaml'));
+            $body['agent']['symbol'] = $this->agent->name;
+            $body['probes'] = ['pool' => true, 'target' => 1, 'max_price' => 50000, 'min_working_capital' => 75000];
+            $episode = $this->primary(revision: app(CampaignPlaybook::class)->import(Yaml::dump($body, 12)));
+        }
+        $runner = app(AutomationRunner::class);
+        $scout = $mesh
+            ? $runner->previewMeshScout($this->agent, $this->probe('LOCAL-2'), 'X1-TEST-A', ['reserve' => 0], $episode)
+            : $runner->preview($this->agent, 'LOCAL-2', ['strategy' => 'scout', 'destination' => 'X1-TEST-A',
+                'reserve' => $episode->grant()->limits['reserve_credits'], 'max_fuel' => 20, 'max_spend' => 10,
+                'max_loss' => 10, 'minutes' => 15, 'cycles' => 1, 'one_way' => true]);
+        $runner->startCampaign($this->agent, $scout, $episode);
+        RefusedTransport::install(function (Request $request) {
+            $world = $this->world();
+            [$body, $status] = FakeSpaceTraders::respond($world, $request);
+
+            return Http::response($body, $status);
+        });
+        $this->workRun($scout);
+        $this->assertSame('blocked', $scout->fresh()->state->value, $scout->fresh()->blocked_reason ?? '');
+        $this->assertTrue($scout->fresh()->totals['transport_presend']);
+        $this->assertDatabaseHas('ship_actions', ['automation_run_id' => $scout->id, 'state' => 'rejected', 'outcome->confirmed_not_sent' => true]);
+        $directory = config('gameplay.request_budget_path');
+        $budgetFile = $directory.'/budget.json';
+        $budget = json_decode(file_get_contents($budgetFile), true, flags: JSON_THROW_ON_ERROR);
+        $budget['transport_failures']['blocked_until'] = microtime(true) - 1;
+        file_put_contents($budgetFile, json_encode($budget, JSON_THROW_ON_ERROR));
+
+        $this->tickC0();
+
+        $this->assertNull($scout->fresh()->active_agent_id);
+        $this->assertArrayNotHasKey('mesh_dispatch_failed', $episode->fresh()->state);
+        $this->assertArrayNotHasKey('probe_position_failed', $episode->fresh()->state);
+        $this->assertSame([], $this->world()['writes']);
     }
 
     public function test_fresh_station_covered_yard_can_position_spare_then_buy_a_tier_two_probe_while_dwelling(): void

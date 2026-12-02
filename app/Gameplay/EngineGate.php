@@ -31,6 +31,18 @@ class EngineGate
         return $engine->session_id;
     }
 
+    public function shutdownDeadline(): ?int
+    {
+        $requested = $this->enabled() ? LocalEngine::find(1)?->stop_requested_at : null;
+        if ($requested === null) {
+            return null;
+        }
+
+        $remaining = $requested->getTimestamp() + LocalEngineManager::shutdownAllowanceSeconds() - microtime(true);
+
+        return hrtime(true) + (int) (max(0, $remaining) * 1e9);
+    }
+
     // Called inside the same SQLite transaction as intent reservation or approval.
     public function check(?string $session): void
     {

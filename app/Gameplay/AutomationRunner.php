@@ -659,6 +659,8 @@ class AutomationRunner
             $grant = $episode->grant();
             $agent->refresh();
             $episode->refresh();
+            app(PositionCleanup::class)->check($agent, [$run->ship_symbol]);
+            app(RequestBudget::class)->requireTransportAvailable();
             $v8 = $run->plan_version === 8;
             $drift = $v8 && $run->strategy === 'position' && ($run->plan['route']['mode'] ?? null) === 'DRIFT';
             $extended = isset($run->plan['mesh_episode']) && (! $v8 || $run->strategy === 'scout');
@@ -1252,7 +1254,7 @@ class AutomationRunner
         }, seconds: 0);
     }
 
-    private function positionCleanupDeadline(AutomationRun $run, Agent $agent): ?CarbonImmutable
+    public function positionCleanupDeadline(AutomationRun $run, Agent $agent): ?CarbonImmutable
     {
         if ($run->strategy !== 'position' || ($run->plan['route']['mode'] ?? null) !== 'DRIFT') {
             return null;
@@ -1483,6 +1485,9 @@ class AutomationRunner
                     return false;
                 }
             } else {
+                if ($run->fresh()->active_agent_id) {
+                    app(PositionCleanup::class)->preserve($run);
+                }
                 $run->update($fields);
             }
             $this->releaseSaturationHolds($agent, $run);
@@ -1629,11 +1634,9 @@ class AutomationRunner
         }
         $safety = app(CampaignSafety::class);
         $v8Credit = $v8 && CampaignSafety::isCreditCommand($step->command);
-        if ($safety->perShipLocksEnabled($agent)) {
+        if ($v8 || $safety->perShipLocksEnabled($agent)) {
             $this->executor->clear($agent, defer: true, ship: $run->ship_symbol, command: $step->command,
-                targetShip: $step->arguments['targetShip'] ?? null, reservationOnly: $v8Credit);
-        } elseif ($v8) {
-            $this->executor->clear($agent, defer: true, ship: $run->ship_symbol);
+                targetShip: $step->arguments['targetShip'] ?? null, reservationOnly: $v8Credit, arguments: $step->arguments, run: $run);
         }
         $safety->check($run, $agent, $step->command, $step->arguments);
         $cleanup = $v8 && $step->command === 'flight_mode' && ($step->arguments['flightMode'] ?? null) === 'CRUISE' ? $this->positionCleanupDeadline($run, $agent) : null;
@@ -1731,6 +1734,9 @@ class AutomationRunner
         if ($totals['cycles'] >= $run->plan['cycles'] || $lastContribution <= 0) {
             $totals['finished_at'] = now()->toIso8601String();
             DB::transaction(function () use ($run, $totals, $lastContribution) {
+                if ($run->fresh()->active_agent_id) {
+                    app(PositionCleanup::class)->preserve($run);
+                }
                 $run->update(['totals' => $totals, 'state' => RunState::Completed, 'active_agent_id' => null, 'next_action_at' => null,
                     'blocked_reason' => ($run->plan['strategy'] ?? 'mining') === 'scout' ? 'Observation complete. No earnings were assumed.' : ($lastContribution <= 0 ? 'Trip finished without positive cash contribution. A new preview is required.' : null)]);
                 if ($run->strategy === 'sell_aboard') {
@@ -1906,7 +1912,12 @@ class AutomationRunner
         $totals['ending_fuel'] = $ship['fuel']['current'];
         $totals['unsold'] = MiningPlanner::inventory($ship);
         $totals['elapsed_seconds'] = (int) $run->started_at->diffInSeconds(now());
-        $run->update(['state' => RunState::Completed, 'active_agent_id' => null, 'next_action_at' => null, 'totals' => $totals]);
+        DB::transaction(function () use ($run, $totals) {
+            if ($run->fresh()->active_agent_id) {
+                app(PositionCleanup::class)->preserve($run);
+            }
+            $run->update(['state' => RunState::Completed, 'active_agent_id' => null, 'next_action_at' => null, 'totals' => $totals]);
+        });
     }
 
     public function finishStop(AutomationRun $run, string $reason): void
@@ -1922,6 +1933,9 @@ class AutomationRunner
         }
         $totals['stopped_at'] = now()->toIso8601String();
         DB::transaction(function () use ($run, $totals, $reason) {
+            if ($run->fresh()->active_agent_id) {
+                app(PositionCleanup::class)->preserve($run);
+            }
             $run->update(['state' => RunState::Stopped, 'active_agent_id' => null, 'next_action_at' => null, 'totals' => $totals, 'blocked_reason' => $reason]);
             if (($run->plan_version === 8 || $run->strategy === 'sell_aboard') && $agent = Agent::find($run->agent_id)) {
                 $this->settleStoppedRunHolds($agent, $run, self::hasTradeCargo($run) || array_sum($totals['unsold'] ?? []) > 0);

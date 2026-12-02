@@ -1325,13 +1325,21 @@ class CampaignProbeBootstrap
         $totals['unsold'] = MiningPlanner::inventory($ship);
         $totals['elapsed_seconds'] = $run->started_at ? (int) $run->started_at->diffInSeconds(now()) : 0;
         $totals['finished_at'] = now()->toIso8601String();
-        if (! AutomationRun::whereKey($run->id)->withActiveAuthority($run->agent_id)->update([
-            'totals' => json_encode($totals, JSON_THROW_ON_ERROR),
-            'state' => RunState::Completed,
-            'active_agent_id' => null,
-            'next_action_at' => null,
-            'blocked_reason' => null,
-        ])) {
+        $retired = DB::transaction(function () use ($run, $totals) {
+            if (! AutomationRun::whereKey($run->id)->withActiveAuthority($run->agent_id)->update([
+                'totals' => json_encode($totals, JSON_THROW_ON_ERROR),
+                'state' => RunState::Completed,
+                'active_agent_id' => null,
+                'next_action_at' => null,
+                'blocked_reason' => null,
+            ])) {
+                return false;
+            }
+            app(PositionCleanup::class)->preserve($run);
+
+            return true;
+        });
+        if (! $retired) {
             return;
         }
         $action = ShipAction::where('automation_run_id', $run->id)->where('command', 'buy_ship')->whereIn('state', ['confirmed', 'acknowledged'])->first();

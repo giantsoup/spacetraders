@@ -5,7 +5,9 @@ namespace Tests\Feature;
 use App\Enums\RunState;
 use App\Gameplay\AgentSynchronizer;
 use App\Gameplay\AutomationRunner;
+use App\Gameplay\AutoReconcile;
 use App\Gameplay\Bridge\BridgeGuards;
+use App\Gameplay\CampaignDirector;
 use App\Gameplay\CampaignHealth;
 use App\Gameplay\CampaignProbeBootstrap;
 use App\Gameplay\CampaignSafety;
@@ -13,6 +15,7 @@ use App\Gameplay\CampaignSaturation;
 use App\Gameplay\CommandRules;
 use App\Gameplay\CorridorBook;
 use App\Gameplay\CreditAccounting;
+use App\Gameplay\Engine\EngineHost;
 use App\Gameplay\FleetMetrics;
 use App\Gameplay\FuelPlanner;
 use App\Gameplay\GameException;
@@ -31,12 +34,15 @@ use App\Jobs\ExecuteShipCommand;
 use App\Models\Agent;
 use App\Models\AutomationRun;
 use App\Models\CampaignEpisode;
+use App\Models\CampaignEvent;
 use App\Models\CampaignGrant;
 use App\Models\CampaignRevision;
 use App\Models\GameObservation;
+use App\Models\LocalEngine;
 use App\Models\ReconMission;
 use App\Models\ShipAction;
 use App\Models\User;
+use App\Services\SpaceTradersClient;
 use Carbon\CarbonImmutable;
 use Closure;
 use GuzzleHttp\Psr7\Response as PsrResponse;
@@ -50,7 +56,11 @@ use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
+use Symfony\Component\Process\Process;
 use Symfony\Component\Yaml\Yaml;
+use Tests\Support\CampaignBridgeFixture;
+use Tests\Support\EngineFixture;
+use Tests\Support\FakeEngineHost;
 use Tests\Support\FakeSpaceTraders;
 use Tests\TestCase;
 
@@ -71,6 +81,10 @@ class FleetSaturationTransportTest extends TestCase
     private CarbonImmutable $epoch;
 
     private array $world;
+
+    private ?string $refusedBase = null;
+
+    private ?Closure $afterMutation = null;
 
     protected function setUp(): void
     {
@@ -106,8 +120,14 @@ class FleetSaturationTransportTest extends TestCase
         Http::preventStrayRequests();
         Http::fake(function (Request $request) {
             $path = parse_url($request->url(), PHP_URL_PATH);
+            if ($this->refusedBase && $request->method() !== 'GET' && str_starts_with($request->url(), $this->refusedBase.'/')) {
+                return null;
+            }
             if ($request->method() !== 'GET') {
                 $this->world['write_workloads'][] = FleetMetrics::currentWorkload();
+            }
+            if ($request->method() === 'POST' && str_ends_with($path, '/orbit') && ($this->world['lose_orbit_before_apply'] ?? false)) {
+                throw new ConnectionException('The connection closed without an orbit response.');
             }
             if ($request->method() === 'POST' && str_ends_with($path, '/purchase') && ($this->world['lose_purchase_before_apply'] ?? false)) {
                 throw new ConnectionException('Connection closed before the purchase reached the provider.');
@@ -122,6 +142,9 @@ class FleetSaturationTransportTest extends TestCase
             $this->world['foundation'] = ! $refuel;
             [$body, $status] = FakeSpaceTraders::respond($this->world, $request);
             $this->world['foundation'] = true;
+            if ($request->method() !== 'GET') {
+                ($this->afterMutation)?->__invoke($request);
+            }
             $lostResponse = 'lose_'.basename($path).'_response';
             if ($request->method() === 'POST' && ($this->world[$lostResponse] ?? false)) {
                 $this->world[$lostResponse] = false;
@@ -1305,6 +1328,163 @@ class FleetSaturationTransportTest extends TestCase
         $this->assertSame($this->agent->id, $run->fresh()->active_agent_id);
     }
 
+    #[TestWith(['buy'])]
+    #[TestWith(['sell'])]
+    #[TestWith(['mine'])]
+    public function test_proven_unsent_v8_actions_release_their_transport_reservations(string $command): void
+    {
+        if ($command === 'mine') {
+            $run = $this->extractionRun('mine');
+            $this->advance($run, execute: false);
+            $action = ShipAction::where('automation_run_id', $run->id)->sole();
+            $orders = [];
+        } else {
+            $this->campaign(true);
+            if ($command === 'sell') {
+                $this->world['ships'][0]['nav']['waypointSymbol'] = self::BUYER;
+                $this->loadShip(self::SHIP);
+            }
+            $this->seedWorld();
+            $run = $this->tradeRun(10, [10]);
+            if ($command === 'sell') {
+                $run->update(['totals' => array_replace($run->totals, ['phase' => 'deliver', 'leg_purchased' => [10]])]);
+            }
+            $orders = app(CorridorBook::class)->reserveOrders($this->agent, [
+                ['owner_type' => 'run', 'owner_id' => (string) $run->id, 'good' => 'IRON_ORE', 'leg_index' => 0, 'batch_index' => 0,
+                    'tie_key' => 'transport-proof', 'landing_at' => now()->timestamp, 'side' => $command,
+                    'units' => 10, 'market' => $command === 'buy' ? self::SOURCE : self::BUYER],
+            ]);
+            $action = $this->action($command, ['symbol' => 'IRON_ORE', 'units' => 10, 'leg_index' => 0]
+                + ($command === 'buy' ? ['maxTotal' => 100] : ['minTotal' => 110]), $run);
+            if ($command === 'buy') {
+                $this->afterWriteReservation(fn () => $this->at(12));
+                $this->execute($action, 'pending');
+                $this->assertSame('pretransport', $action->outcome['local_refusal']['stage']);
+                $this->assertSame(1, $action->outcome['transport_attempt']);
+            }
+        }
+
+        $this->refuseUpstreamWrites();
+        $this->execute($action, 'rejected');
+
+        $this->assertTrue($action->outcome['confirmed_not_sent']);
+        $this->assertSame('pre_send', $action->outcome['transport_failure']['phase']);
+        $this->assertSame($command === 'buy' ? 2 : 1, $action->outcome['transport_attempt']);
+        $this->assertNull($action->sent_at);
+        $this->assertSame([], $this->world['writes']);
+        $this->assertTrue($run->fresh()->totals['transport_presend']);
+        $this->assertSame(RunState::Blocked, $run->fresh()->state);
+        if ($orders !== []) {
+            $this->assertSame('released', $this->reservation($action)->state);
+            $batch = $this->bookOrder($orders[0]);
+            $this->assertSame('reserved', $batch->state);
+            $this->assertNull($batch->ship_action_id);
+        }
+    }
+
+    #[TestWith(['locked', false])]
+    #[TestWith(['unavailable', false])]
+    #[TestWith(['locked', true])]
+    #[TestWith(['unavailable', true])]
+    public function test_write_settles_after_budget_storage_fails_and_the_intent_deadline_elapses(string $storage, bool $lost): void
+    {
+        $this->campaign(true);
+        $this->seedWorld();
+        $run = $this->tradeRun(10, [10]);
+        $action = $this->action('buy', ['symbol' => 'IRON_ORE', 'units' => 10, 'leg_index' => 0, 'maxTotal' => 100], $run);
+        $directory = config('gameplay.request_budget_path');
+        $lock = null;
+        $disabled = $directory.'-unavailable';
+        $this->world['lose_purchase_response'] = $lost;
+        $transports = [];
+        $this->afterMutation = function () use ($directory, $disabled, $storage, $action, &$lock, &$transports): void {
+            $transports[] = $action->fresh()->state->value;
+            $this->at(181);
+            if ($storage === 'locked') {
+                $lock = fopen($directory.'/budget.lock', 'c');
+                $this->assertTrue(flock($lock, LOCK_EX | LOCK_NB));
+            } else {
+                file_put_contents($disabled, 'storage path is a file');
+                config(['gameplay.request_budget_path' => $disabled]);
+            }
+        };
+
+        try {
+            $this->execute($action, $lost ? 'uncertain' : 'confirmed');
+        } finally {
+            if (is_resource($lock)) {
+                fclose($lock);
+            }
+            config(['gameplay.request_budget_path' => $directory]);
+        }
+        $this->assertSame(['sending'], $transports);
+        $this->assertCount(1, $this->world['writes']);
+        $this->assertNull($this->episode->grant()->paused_at);
+        $this->assertSame($lost ? 'uncertain' : 'settled', $this->reservation($action)->state);
+        if (! $lost) {
+            $this->assertTrue($action->outcome['response_validated']);
+            $this->assertSame(10, $run->fresh()->totals['leg_purchased'][0]);
+        }
+        $this->execute($action, $lost ? 'uncertain' : 'confirmed');
+        $this->assertCount(1, $this->world['writes']);
+    }
+
+    public function test_response_budget_recording_keeps_its_own_lock_window_after_reserve_deadline(): void
+    {
+        $this->campaign(true);
+        $this->seedWorld();
+        $run = $this->tradeRun(10, [10]);
+        $action = $this->action('buy', ['symbol' => 'IRON_ORE', 'units' => 10, 'leg_index' => 0, 'maxTotal' => 100], $run);
+        $budget = app(RequestBudget::class);
+        $holder = null;
+        $before = null;
+        $deadline = microtime(true) + 0.65;
+        $this->afterMutation = function () use (&$holder, &$before, $budget, $deadline): void {
+            $before = $budget->usage()['host']['responses'];
+            $holder = new Process([PHP_BINARY, '-r', <<<'PHP_CHILD'
+                $lock = fopen($argv[1], 'c');
+                flock($lock, LOCK_EX);
+                fwrite(STDOUT, "locked\n");
+                fflush(STDOUT);
+                usleep(max(0, (int) (((float) $argv[2] + .1 - microtime(true)) * 1e6)));
+                fclose($lock);
+                PHP_CHILD, config('gameplay.request_budget_path').'/budget.lock', (string) $deadline]);
+            $holder->setTimeout(3)->start();
+            $this->assertTrue($holder->waitUntil(fn ($type, $output) => str_contains($output, 'locked')));
+        };
+
+        try {
+            app(SpaceTradersClient::class)->scope(fn () => $this->execute($action), deadline: $deadline);
+        } finally {
+            $holder?->stop(0);
+        }
+        $this->assertNotNull($before);
+        $this->assertGreaterThan($deadline, microtime(true));
+        $this->assertSame($before + 1, $budget->usage()['host']['responses']);
+        $budget->reserve(priority: 'safety');
+        $this->assertCount(1, $this->world['writes']);
+        $this->assertTrue($action->outcome['response_validated']);
+        $this->assertNull($this->episode->grant()->paused_at);
+    }
+
+    private function refuseUpstreamWrites(): void
+    {
+        $listener = stream_socket_server('tcp://127.0.0.1:0');
+        $this->refusedBase = 'https://'.stream_socket_get_name($listener, false).'/v2';
+        fclose($listener);
+        Http::allowStrayRequests([$this->refusedBase.'/*']);
+        $this->app->instance(SpaceTradersClient::class, new class($this->refusedBase) extends SpaceTradersClient
+        {
+            public function __construct(private readonly string $base) {}
+
+            protected function baseUrl(): string
+            {
+                return $this->base;
+            }
+        });
+        $this->app->forgetInstance(SpaceTradersApi::class);
+    }
+
     #[DataProvider('driftBoundaries')]
     public function test_drift_positioning_restores_cruise_after_arrival_or_a_refused_navigation(string $case): void
     {
@@ -1376,6 +1556,316 @@ class FleetSaturationTransportTest extends TestCase
             $this->assertNull($run->active_agent_id);
         }
         $this->assertCount($late ? 1 : 2, array_filter($this->shipTrace(), fn ($request) => $request === 'GET /my/ships/LOCAL-1'));
+    }
+
+    #[TestWith(['active'])]
+    #[TestWith(['in transit'])]
+    #[TestWith(['arrival outside cleanup'])]
+    #[TestWith(['wake at cutoff', 'cleanup'])]
+    #[TestWith(['wake at cutoff', 'reset'])]
+    #[TestWith(['wake at cutoff', 'grant'])]
+    #[TestWith(['expired grant'])]
+    #[TestWith(['stopping'])]
+    #[TestWith(['expired'])]
+    public function test_bundle_drifts_only_until_the_original_cruise_restoration_is_settled(string $runState, ?string $wakeCutoff = null): void
+    {
+        $run = $this->startDriftPosition();
+        $cleanupDeadline = CarbonImmutable::parse($run->plan['route']['cleanup']['expires_at']);
+        $cutoff = $this->epoch->addHour();
+        $this->world['travel_seconds'] = match ($runState) {
+            'arrival outside cleanup' => (int) $this->epoch->diffInSeconds($cleanupDeadline) + 10,
+            'wake at cutoff' => (int) $this->epoch->diffInSeconds($cutoff) - 2,
+            default => 90,
+        };
+        $this->world['fuel_consumption'] = 3;
+        $this->world['navigation_damage_receipt'] = 'failed refresh';
+        $this->world['navigation_refresh_error'] = true;
+        $this->at(1);
+        $this->advance($run);
+        $navigation = ShipAction::where('automation_run_id', $run->id)->where('command', 'navigate')->sole();
+        $this->assertSame('uncertain', $navigation->state->value, $navigation->message ?? '');
+        $this->assertTrue($navigation->outcome['response_validated']);
+        $this->world['navigation_refresh_error'] = false;
+        $this->world['navigation_damage_receipt'] = null;
+        if ($runState === 'expired grant') {
+            CampaignGrant::whereKey($this->episode->campaign_grant_id)->update(['expires_at' => now()->subSecond()]);
+        }
+        if ($wakeCutoff !== null) {
+            $this->assertSame($cutoff->subSecond()->toIso8601String(), $this->world['ships'][0]['nav']['route']['arrival']);
+            match ($wakeCutoff) {
+                'cleanup' => $run->update(['plan->route->cleanup->expires_at' => $cutoff->toIso8601String()]),
+                'reset' => $this->episode->update(['next_reset_at' => $cutoff]),
+                'grant' => CampaignGrant::whereKey($this->episode->campaign_grant_id)->update(['expires_at' => $cutoff]),
+            };
+        }
+        $inTransit = in_array($runState, ['in transit', 'arrival outside cleanup', 'wake at cutoff'], true);
+        if (! $inTransit) {
+            $this->travelTo($runState === 'expired' ? $cleanupDeadline->addSecond() : $this->epoch->addSeconds(92));
+        }
+        $keepRunning = in_array($runState, ['active', 'in transit'], true);
+        $runner = app(AutomationRunner::class);
+        if ($runState === 'stopping') {
+            $runner->stop($run);
+        }
+
+        $result = app(AutoReconcile::class)->run($navigation);
+        $this->assertSame('confirmed', $result['status']);
+        $this->assertSame('retained_validated_receipt', $result['source']);
+        $this->assertSame(! $keepRunning, $navigation->fresh()->review_required);
+        $this->assertSame($keepRunning, $navigation->fresh()->outcome['position_review_pending']);
+        if ($keepRunning) {
+            $this->assertNull($run->fresh()->stop_requested_at);
+            $this->assertSame(RunState::Running, $run->fresh()->state);
+            $this->assertSame('cleanup', $run->fresh()->totals['position_phase']);
+            if ($inTransit) {
+                $this->assertSame('IN_TRANSIT', $this->fields()['nav']['value']['status']);
+                $this->advance($run);
+                $this->assertCount(2, $this->world['writes']);
+                $this->assertFalse($navigation->fresh()->review_required);
+                $this->at(92);
+            }
+            $this->advance($run);
+            $this->assertSame('CRUISE', $this->fields()['nav']['value']['flightMode']);
+            $this->assertTrue($navigation->fresh()->review_required);
+            $this->assertFalse($navigation->fresh()->outcome['position_cleanup_pending']);
+        } else {
+            $this->assertNotNull($run->fresh()->stop_requested_at);
+            $this->assertTrue($navigation->fresh()->outcome['position_cleanup_pending']);
+            $this->assertSame('DRIFT', $this->fields()['nav']['value']['flightMode']);
+        }
+        $this->assertCount($keepRunning ? 3 : 2, $this->world['writes']);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_manual_reconciliation_retires_drift_run_and_director_skips_the_held_ship(bool $linkedReview): void
+    {
+        config(['gameplay.auto_reconcile' => false]);
+        $run = $this->startDriftPosition('DOCKED');
+        $this->world['lose_orbit_before_apply'] = true;
+        $this->advance($run);
+        $orbit = ShipAction::where('automation_run_id', $run->id)->where('command', 'orbit')->sole();
+        $this->assertSame('uncertain', $orbit->state->value);
+        $executor = app(ShipCommandExecutor::class);
+        $reconciled = $executor->reconcile($this->agent, $orbit);
+        $this->assertSame('DRIFT', $reconciled->outcome['ship']['nav']['flightMode']);
+        $this->assertSame('DOCKED', $reconciled->outcome['ship']['nav']['status']);
+        $switch = ShipAction::where('automation_run_id', $run->id)->where('command', 'flight_mode')->sole();
+        if ($linkedReview) {
+            $switch->update(['outcome->position_review_pending' => true]);
+        }
+        $executor->acknowledgeUncertain($this->agent, $orbit, 'Inspected the current docked ship.');
+        $this->assertNull($run->fresh()->active_agent_id);
+        $this->assertNull($this->episode->grant()->paused_at);
+        $this->assertTrue($switch->fresh()->outcome['position_cleanup_pending']);
+        $this->assertSame($linkedReview, $switch->fresh()->review_required);
+        $key = "position_cleanup:{$this->agent->id}:{$this->agent->reset_id}:{$switch->ship_symbol}:{$switch->id}";
+        $this->assertArrayHasKey($key, app(CampaignHealth::class)->problems($this->episode->grant()));
+        $blocker = collect(app(BridgeGuards::class)->agentBlockers($this->agent))->firstWhere('code', 'position_cleanup_pending');
+        $this->assertStringEndsWith('#activity', $blocker['href']);
+
+        $runner = app(AutomationRunner::class);
+        $preview = $run->replicate()->fill(['state' => RunState::Preview, 'active_agent_id' => null, 'started_at' => null, 'stop_requested_at' => null]);
+        $preview->save();
+        $this->assertBlocked(fn () => $runner->startCampaign($this->agent, $preview, $this->episode));
+        $count = AutomationRun::where('ship_symbol', self::SHIP)->count();
+        config(['gameplay.local_engine_enabled' => true]);
+        $this->app->instance(EngineHost::class, new FakeEngineHost);
+        EngineFixture::healthy();
+        $this->assertTrue(app(CampaignDirector::class)->tick());
+        $this->assertSame($count, AutomationRun::where('ship_symbol', self::SHIP)->count());
+        $this->assertSame(RunState::Preview, $preview->fresh()->state);
+        $this->assertNull($this->episode->grant()->paused_at);
+        $restore = $executor->preview($this->agent, self::SHIP, 'flight_mode', ['flightMode' => 'CRUISE'], 'restore-held-drift');
+        $executor->approve($this->agent, $restore);
+        $this->execute($restore);
+        $this->assertSame('CRUISE', $this->fields()['nav']['value']['flightMode']);
+        $this->assertFalse($switch->fresh()->outcome['position_cleanup_pending']);
+        $this->assertSame($linkedReview, $switch->fresh()->review_required);
+        $this->assertArrayNotHasKey($key, app(CampaignHealth::class)->problems($this->episode->grant()));
+    }
+
+    #[TestWith(['orbit', false])]
+    #[TestWith(['flight_mode', false])]
+    #[TestWith(['flight_mode', true])]
+    public function test_proven_unsent_drift_cleanup_reuses_only_the_pinned_cruise_authority(string $command, bool $expire): void
+    {
+        $this->app->instance(RequestBudget::class, new class($this->epoch) extends RequestBudget
+        {
+            public function __construct(private readonly CarbonImmutable $epoch) {}
+
+            protected function now(): float
+            {
+                return microtime(true) + now()->timestamp - $this->epoch->timestamp;
+            }
+        });
+        config(['gameplay.local_engine_enabled' => true]);
+        $this->app->instance(EngineHost::class, new FakeEngineHost);
+        EngineFixture::healthy();
+        $run = $this->startDriftPosition('DOCKED');
+        if ($command === 'flight_mode') {
+            $this->at(20);
+            LocalEngine::whereKey(1)->update(['heartbeat_at' => now()]);
+        }
+        $this->advance($run, execute: false);
+        $attempt = ShipAction::where('automation_run_id', $run->id)->where('state', 'pending')->sole();
+        $this->assertSame($command, $attempt->command);
+        $this->refuseUpstreamWrites();
+        $this->execute($attempt, 'rejected');
+        $this->assertTrue($attempt->outcome['position_cleanup_pending']);
+        $this->assertTrue($attempt->outcome['confirmed_not_sent']);
+        $this->assertSame('cleanup', $run->fresh()->totals['position_phase']);
+        $this->assertSame(RunState::Waiting, $run->fresh()->state);
+
+        $this->refusedBase = null;
+        $this->advance($run);
+        $this->assertCount(1, $this->world['writes']);
+        $this->travelTo($expire ? CarbonImmutable::parse($run->plan['route']['cleanup']['expires_at'])->addSecond() : now()->toImmutable()->addSeconds(12));
+        LocalEngine::whereKey(1)->update(['heartbeat_at' => now()]);
+        if (! $expire) {
+            // Wind-down would normally hand off a positioning run.
+            $this->episode->update(['next_reset_at' => now()->addMinutes(30)]);
+            $this->assertTrue(app(CampaignDirector::class)->tick());
+            $this->assertNull($run->fresh()->stop_requested_at);
+        }
+        $this->advance($run);
+        if ($expire) {
+            $this->assertNull($run->fresh()->active_agent_id);
+            $this->assertTrue($attempt->fresh()->outcome['position_cleanup_pending']);
+            $this->assertCount(1, $this->world['writes']);
+
+            return;
+        }
+        $restored = ShipAction::where('automation_run_id', $run->id)->where('arguments->flightMode', 'CRUISE')->whereKeyNot($attempt->id)->sole();
+        $this->assertSame('confirmed', $restored->state->value);
+        $this->assertFalse($attempt->fresh()->outcome['position_cleanup_pending']);
+        $this->assertSame(['DRIFT', 'CRUISE'], array_column(array_column($this->world['writes'], 'arguments'), 'flightMode'));
+    }
+
+    public function test_late_purchase_commit_cannot_clear_uncertainty_or_admit_a_replacement(): void
+    {
+        $this->campaign(true);
+        $this->seedWorld();
+        $run = $this->tradeRun(10, [10]);
+        $buy = $this->action('buy', ['symbol' => 'IRON_ORE', 'units' => 10, 'leg_index' => 0, 'maxTotal' => 100], $run);
+        $credits = $this->agent->fresh()->credits;
+        $this->world['lose_purchase_before_apply'] = true;
+        $this->execute($buy, 'uncertain');
+        $this->assertSame('evidence_ready', app(AutoReconcile::class)->run($buy)['status']);
+        $this->assertSame('uncertain', $this->reservation($buy)->state);
+        $this->assertSame($credits, $this->agent->fresh()->credits);
+        $this->world['credits'] -= 100;
+        $this->loadShip(self::SHIP);
+        $this->world['lose_purchase_before_apply'] = false;
+        $this->assertBlocked(fn () => app(ShipCommandExecutor::class)->preview(
+            $this->agent, self::SHIP, 'buy', ['symbol' => 'IRON_ORE', 'units' => 10, 'maxTotal' => 100], 'late-commit-replacement',
+        ));
+        $this->assertSame('evidence_ready', app(AutoReconcile::class)->run($buy->fresh())['status']);
+        $this->assertSame('uncertain', $buy->fresh()->state->value);
+        $this->assertSame('uncertain', $this->reservation($buy)->state);
+        $this->assertSame($credits, $this->agent->fresh()->credits);
+        $this->assertSame([], $this->world['writes']);
+    }
+
+    #[TestWith(['arm net loss'])]
+    #[TestWith(['consecutive losses'])]
+    public function test_just_harvested_retained_sale_receipt_blocks_a_resume(string $threshold): void
+    {
+        $this->campaign(true);
+        $armLoss = $threshold === 'arm net loss';
+        $symbol = $armLoss ? 'LOCAL-2' : self::SHIP;
+        $shipIndex = $armLoss ? 1 : 0;
+        $this->world['ships'][$shipIndex]['nav']['waypointSymbol'] = self::BUYER;
+        $this->loadShip($symbol);
+        $this->seedWorld();
+        $primary = $this->episode->grant();
+        $episode = $armLoss ? $this->armEpisode($symbol) : $this->episode;
+        $grant = $episode->grant();
+        $run = $this->tradeRun(10, [10], ['stimulus' => ['loss_auth' => 6000]], shipSymbol: $symbol);
+        $totals = array_replace($run->totals, ['phase' => 'deliver', 'leg_purchased' => [10],
+            'leg_purchase_cost' => [6000], 'purchase_cost' => 6000, 'unsold' => ['IRON_ORE' => 10]]);
+        $run->update(['ship_symbol' => $symbol, 'campaign_episode_id' => $episode->id, 'totals' => $totals,
+            'plan' => array_replace($run->plan, ['grant_id' => $grant->id, 'revision_hash' => $grant->revision_hash,
+                'campaign_episode_id' => $episode->id, 'saturation_grant_id' => $primary->id, 'saturation_revision_hash' => $primary->revision_hash])]);
+        if (! $armLoss) {
+            $prior = $run->replicate()->fill(['active_agent_id' => null, 'state' => 'completed', 'started_at' => now()->subMinute(),
+                'totals' => $totals + ['leg_sold' => [10], 'leg_sale_proceeds' => [300]]]);
+            $prior->save();
+        }
+        $sell = $this->action('sell', ['symbol' => 'IRON_ORE', 'units' => 10, 'minTotal' => 110, 'leg_index' => 0], $run);
+        ShipAction::updated(function (ShipAction $action) use ($sell) {
+            if ($action->id === $sell->id && $action->state->value === 'sending' && ($action->outcome['response_validated'] ?? false)) {
+                throw new ReadStateUnavailable('Confirmation fault after durable sale response.');
+            }
+        });
+        $this->execute($sell, 'uncertain');
+        $this->assertTrue($sell->outcome['response_validated']);
+        CampaignBridgeFixture::primary(User::findOrFail($this->agent->user_id), 'OTHERFLEET', $this->agent->reset_id);
+        app(CampaignHealth::class)->evaluateKillSwitch();
+        $pause = CampaignEvent::where('campaign_grant_id', $grant->id)->where('kind', 'pause')->sole();
+
+        $recovery = app(AutoReconcile::class);
+        $this->assertSame('confirmed', $recovery->run($sell)['status']);
+        app(AutomationRunner::class)->advance($run->id);
+        $this->assertNull($run->fresh()->active_agent_id);
+        $this->assertDatabaseMissing('campaign_events', ['kind' => 'load_result', 'campaign_episode_id' => $episode->id]);
+        $recovery->dispatch();
+
+        $this->assertSame('uncertain_action', $grant->fresh()->pause_reason);
+        $key = 'auto_reconcile:resume:'.$pause->id;
+        $this->assertSame('review_blocked', DB::table('game_runtime')->where('key', $key)->value('value->status'));
+        $loads = CampaignEvent::where('campaign_episode_id', $episode->id)->where('kind', 'load_result')->get();
+        $this->assertCount($armLoss ? 1 : 2, $loads);
+        $this->assertSame(-5700, $loads->sole(fn (CampaignEvent $event) => $event->data['run_id'] === $run->id)->data['net']);
+        $this->assertCount(1, $this->world['writes']);
+    }
+
+    public function test_missing_credit_reservation_vetoes_a_real_retained_v8_purchase_receipt(): void
+    {
+        $this->campaign(true);
+        $this->seedWorld();
+        $run = $this->tradeRun(10, [10]);
+        $buy = $this->action('buy', ['symbol' => 'IRON_ORE', 'units' => 10, 'leg_index' => 0, 'maxTotal' => 100], $run);
+        $originalCredits = $this->agent->fresh()->credits;
+        ShipAction::updated(function (ShipAction $action) use ($buy) {
+            if ($action->id === $buy->id && $action->state->value === 'sending' && ($action->outcome['response_validated'] ?? false)) {
+                throw new ReadStateUnavailable('Confirmation fault after durable response evidence.');
+            }
+        });
+        $this->execute($buy, 'uncertain');
+        $this->assertTrue($buy->outcome['response_validated']);
+        DB::table('credit_reservations')->where('ship_action_id', $buy->id)->delete();
+        $before = DB::table('ship_state_chains')->orderBy('id')->get()->all();
+
+        $this->assertSame('evidence_ready', app(AutoReconcile::class)->run($buy)['status']);
+        $this->assertSame('uncertain', $buy->fresh()->state->value);
+        $this->assertSame($originalCredits, $this->agent->fresh()->credits);
+        $this->assertArrayNotHasKey('applied_action_ids', $run->fresh()->totals);
+        $this->assertEquals($before, DB::table('ship_state_chains')->orderBy('id')->get()->all());
+        $this->assertCount(1, $this->world['writes']);
+    }
+
+    private function startDriftPosition(string $status = 'IN_ORBIT'): AutomationRun
+    {
+        $this->campaign(true);
+        $this->world['ships'][0]['nav']['status'] = $status;
+        $this->world['ships'][0]['engine']['speed'] = 10;
+        $this->world['waypoints'][1]['x'] = 240;
+        $this->world['waypoints'][1]['y'] = 0;
+        $this->seedWorld();
+        $deadline = $this->epoch->addSeconds(7830);
+        $route = app(RoutePlanner::class)->planDrift($this->agent, $this->world['ships'][0], self::BUYER, $deadline);
+        $runner = app(AutomationRunner::class);
+        $run = $runner->preview($this->agent, self::SHIP, [
+            'plan_version' => 8, 'strategy' => 'position', 'mode' => 'DRIFT', 'destination' => self::BUYER,
+            'settlement_deadline' => $deadline->toIso8601String(), 'route' => $route,
+            'reserve' => 0, 'max_fuel' => 10, 'max_spend' => 100, 'max_loss' => 100,
+        ], $this->episode);
+        $runner->start($this->agent, $run);
+        $this->advance($run);
+        $this->assertSame('DRIFT', $this->fields()['nav']['value']['flightMode']);
+
+        return $run;
     }
 
     public static function driftBoundaries(): array
@@ -2999,7 +3489,7 @@ class FleetSaturationTransportTest extends TestCase
         ], ['phase' => 'deliver', 'extracted' => ['IRON_ORE' => 10]], $ship);
     }
 
-    private function tradeRun(int $units, array $buyBatches, array $plan = [], ?array $extraLeg = null, int $latest = 1500): AutomationRun
+    private function tradeRun(int $units, array $buyBatches, array $plan = [], ?array $extraLeg = null, int $latest = 1500, string $shipSymbol = self::SHIP): AutomationRun
     {
         $leg = [
             'source' => self::SOURCE, 'buyer' => self::BUYER, 'good' => 'IRON_ORE',
@@ -3018,7 +3508,7 @@ class FleetSaturationTransportTest extends TestCase
             ]);
         }
 
-        return $this->campaignRun('trade', $plan + ['legs' => $legs, 'route' => ['fuel_ceiling' => 50], 'market' => self::BUYER, 'min_margin' => 1], ['phase' => 'buy']);
+        return $this->campaignRun('trade', $plan + ['legs' => $legs, 'route' => ['fuel_ceiling' => 50], 'market' => self::BUYER, 'min_margin' => 1], ['phase' => 'buy'], $shipSymbol);
     }
 
     private function refreshMarkets(): void

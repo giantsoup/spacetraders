@@ -121,7 +121,7 @@ Artisan::command('campaign:saturation {--agent=} {--revision=} {--json}', functi
 })->purpose('Evaluate system saturation from stored evidence');
 
 Artisan::command('campaign:pause {--agent=} {--user=}', function (CampaignControl $control, HostLock $lock) use ($operatorId) {
-    $lock->retry('campaign', fn () => $control->pause($control->resolvePrimary($operatorId($this), $this->option('agent')), 'operator_pause'));
+    $lock->retry('campaign', fn () => $control->pausePrimary($control->resolvePrimary($operatorId($this), $this->option('agent'))));
     $this->info('Campaign paused.');
 })->purpose('Pause campaign authority and stop its runs');
 

@@ -6,8 +6,10 @@ use App\Gameplay\CampaignControl;
 use App\Gameplay\CampaignFleet;
 use App\Gameplay\CampaignSafety;
 use App\Gameplay\CampaignTrade;
+use App\Gameplay\CampaignUncertaintyResume;
 use App\Gameplay\GameException;
 use App\Gameplay\HostLock;
+use App\Gameplay\LockContention;
 use App\Models\Agent;
 use App\Models\AutomationRun;
 use App\Models\CampaignEpisode;
@@ -183,7 +185,14 @@ class BridgeActions
                 return $this->changeAuthority($scope, $action, $grantId, $intent, $expected, $expectedHoldId);
             };
 
-            return $agent ? $lock->scoped('agent-'.$agent->id, $work, max(0, $deadline - microtime(true))) : $work();
+            try {
+                return $agent ? $lock->scoped('agent-'.$agent->id, $work, max(0, $deadline - microtime(true))) : $work();
+            } catch (LockContention $exception) {
+                if ($action === 'fleet_pause') {
+                    throw new GameException('The fleet pause could not run while the agent is busy. Use Pause on the campaign status page or campaign:pause --agent='.$symbol.' to pause the primary and keep uncertainty-paused arms from resuming automatically.');
+                }
+                throw $exception;
+            }
         }, max(0, $deadline - microtime(true)));
     }
 
@@ -390,7 +399,7 @@ class BridgeActions
         }
 
         try {
-            [$message, $reconcile] = DB::transaction(function () use ($scope, $fleet, $retire, $targetId, $initial, $expected, $grantId, $expectedHoldId) {
+            [$message, $reconcile] = DB::transaction(function () use ($scope, $fleet, $retire, $targetId, $initial, $expected, $grantId, $expectedHoldId, $action, $intent) {
                 $agent = $this->agent($scope['primary']->user_id, $scope['symbol']);
                 $this->assertIdentity($scope['agent'], $agent);
                 $scope = $this->scope($scope['primary']->user_id, $scope['symbol'], $agent);
@@ -423,6 +432,9 @@ class BridgeActions
                     return [$name.' is already running.', false];
                 }
                 $this->resume($grant, $agent->reset_id);
+                if ($action === 'fleet_resume' && $intent === 'primary') {
+                    app(CampaignUncertaintyResume::class)->consumeArms($agent);
+                }
 
                 return [$name.' resumed. Its next decision uses fresh state.', false];
             });
@@ -513,7 +525,7 @@ class BridgeActions
                     if (BridgeDrain::incomplete($grant, $episode)) {
                         return $name.' is draining and keeps its settlement authority.';
                     }
-                    if ($grant->paused_at) {
+                    if ($grant->paused_at && $grant->pause_reason !== 'uncertain_action') {
                         return $name.' was already paused.';
                     }
                     $runs = $this->activeRuns([$grant->id])->count();

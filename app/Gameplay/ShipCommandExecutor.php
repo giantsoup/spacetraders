@@ -77,7 +77,7 @@ class ShipCommandExecutor
 
                 return $existing;
             }
-            $this->clear($agent, ship: app(CampaignSafety::class)->perShipLocksEnabled($agent) ? $ship : null, command: $command, targetShip: $arguments['targetShip'] ?? null);
+            $this->clear($agent, ship: $ship, command: $command, targetShip: $arguments['targetShip'] ?? null, arguments: $arguments, manual: true);
             $this->assertConfigurationReviewed($agent, $ship);
             $before = $this->rules->inspect($agent, $ship, $command, $arguments);
             $before['operation'] = $this->api->commandMetadata($command, $ship, $arguments);
@@ -231,20 +231,22 @@ class ShipCommandExecutor
             : isset($outcome['body_sha256']) || isset($outcome['response_received_at']);
     }
 
-    public function clear(Agent $agent, ?int $except = null, bool $defer = false, ?string $ship = null, ?string $command = null, ?string $targetShip = null, ?int $leaseId = null, bool $reservationOnly = false): void
+    public function clear(Agent $agent, ?int $except = null, bool $defer = false, ?string $ship = null, ?string $command = null, ?string $targetShip = null, ?int $leaseId = null, bool $reservationOnly = false, array $arguments = [], ?AutomationRun $run = null, bool $manual = false): void
     {
         $others = ShipAction::where('agent_id', $agent->id)->where('reset_id', $agent->reset_id)->when($except, fn ($q) => $q->whereKeyNot($except));
         $safety = app(CampaignSafety::class);
         $split = $safety->perShipLocksEnabled($agent) && $ship !== null;
-        $targets = [];
+        $targets = array_values(array_filter([$ship, $command === 'transfer' ? $targetShip : null]));
+        $restore = $command === 'flight_mode' && ($arguments['flightMode'] ?? null) === 'CRUISE';
+        $reviewExemptions = app(PositionCleanup::class)->check($agent, $targets, $run, $restore);
+        $reviewShip = $manual && ! $split ? null : $ship;
         if ($split) {
             $nonCredit = [...CampaignSafety::SHIP_COMMANDS, 'transfer'];
-            $targets = array_values(array_filter([$ship, $command === 'transfer' ? $targetShip : null], fn ($symbol) => $symbol !== null));
             $primary = CampaignGrant::primaryFor($agent->user_id, $agent->name)->first();
             if ($safety->uncertainCredit($agent) || $safety->creditReview($agent) || $safety->unexplainedBalance($agent, $except)
                 || (! $reservationOnly && CampaignSafety::isCreditCommand($command) && app(StateChain::class)->hasUnresolvedCreditAction($agent, $except))
                 || ($primary && $safety->purchaseConfigurationMismatch($primary, $agent))
-                || (clone $others)->where(fn ($q) => self::reviewFor($q, $ship))->exists()) {
+                || (clone $others)->whereNotIn('id', $reviewExemptions)->where(fn ($q) => self::reviewFor($q, $reviewShip))->exists()) {
                 throw new ActionInFlight('An agent action is uncertain or requires review. Settle it before another command.',
                     0, 'agent', kind: 'uncertain_or_review');
             }
@@ -262,7 +264,7 @@ class ShipCommandExecutor
                 }
             });
         }
-        $reviews = (clone $others)->where(fn ($q) => $q->where('state', 'uncertain')->orWhere(fn ($q) => self::reviewFor($q, $ship)))
+        $reviews = (clone $others)->where(fn ($q) => $q->where('state', 'uncertain')->orWhere(fn ($q) => self::reviewFor($q->whereNotIn('id', $reviewExemptions), $reviewShip)))
             ->orderBy('id')->get(['id', 'ship_symbol']);
         if ($reviews->isNotEmpty()) {
             throw new ActionInFlight('An action is pending, uncertain or requires review. Settle it before another command.',
@@ -293,10 +295,9 @@ class ShipCommandExecutor
 
     private function clearForAction(Agent $agent, ShipAction $action, ?AutomationRun $run = null, bool $reservationOnly = false): void
     {
-        $scoped = app(CampaignSafety::class)->perShipLocksEnabled($agent);
-        $this->clear($agent, $action->id, defer: $run !== null, ship: $run || $scoped ? $action->ship_symbol : null,
+        $this->clear($agent, $action->id, defer: $run !== null, ship: $action->ship_symbol,
             command: $action->command, targetShip: $action->arguments['targetShip'] ?? null,
-            leaseId: $action->arguments['transfer_lease_id'] ?? $action->arguments['transferLeaseId'] ?? null, reservationOnly: $reservationOnly);
+            leaseId: $action->arguments['transfer_lease_id'] ?? $action->arguments['transferLeaseId'] ?? null, reservationOnly: $reservationOnly, arguments: $action->arguments, run: $run, manual: $run === null);
     }
 
     public function assertConfigurationReviewed(Agent $agent, string $ship): void
@@ -403,9 +404,8 @@ class ShipCommandExecutor
         }
         $this->gate->check($action->engine_session_id);
         $safety = app(CampaignSafety::class);
-        if ($safety->perShipLocksEnabled($agent)) {
-            $this->clearForAction($agent, $action, $run);
-        }
+        // Legacy execution holds the same exclusive agent lock from reservation through this recheck.
+        $this->clearForAction($agent, $action, $run);
         $safety->check($run, $agent, $action->command, $action->arguments, boundaryOnly: true);
     }
 
@@ -492,7 +492,6 @@ class ShipCommandExecutor
         }
         $credit = $v8 && CampaignSafety::isCreditCommand($action->command);
         $leaseId = $v8 && $action->command === 'transfer' ? ($action->arguments['transferLeaseId'] ?? $action->arguments['transfer_lease_id'] ?? null) : null;
-        $scoped = app(CampaignSafety::class)->perShipLocksEnabled($agent);
         $received = false;
         $reserved = false;
         $attempt = clone $action;
@@ -515,7 +514,7 @@ class ShipCommandExecutor
         $guardedMovement = $run?->campaign_episode_id && (isset($run->plan['mesh_work'])
             || in_array($run->strategy, ['scout', 'sell_aboard', ...CampaignProbeBootstrap::STRATEGIES], true))
             && in_array($action->command, ['navigate', 'orbit', 'dock', 'refuel'], true);
-        $work = function () use ($agent, $action, $run, $prefetched, &$received, &$reserved, $recon, $outbound, $guardedMovement, $v8, $credit, $leaseId, $scoped, $cleanup, &$refusedBeforeTransport, &$attempt) {
+        $work = function () use ($agent, $action, $run, $prefetched, &$received, &$reserved, $recon, $outbound, $guardedMovement, $v8, $credit, $leaseId, $cleanup, &$refusedBeforeTransport, &$attempt) {
             try {
                 $this->gate->check($action->engine_session_id);
                 if ($v8) {
@@ -604,14 +603,19 @@ class ShipCommandExecutor
                     }
                     $pending = $purchase ? $this->whilePurchaseUnsent($this->purchaseAttemptQuery($attempt))->whereNull('sent_at')
                         : ShipAction::whereKey($action->id)->where('state', 'pending');
-                    if (! $pending->update(['state' => $leaseId ? 'pending' : 'sending', 'before_state' => json_encode($before), 'sent_at' => $leaseId ? null : now()]
-                        + ($run?->strategy === 'gate_recon' ? ['outcome->transport_reservations' => (int) ($action->fresh()->outcome['transport_reservations'] ?? 0) + 1] : []))) {
+                    $current = $pending->first();
+                    $outcome = (object) json_decode($current?->getRawOriginal('outcome') ?? '{}', flags: JSON_THROW_ON_ERROR);
+                    unset($outcome->local_refusal);
+                    $outcome->transport_attempt = ($outcome->transport_attempt ?? 0) + 1;
+                    if ($run?->strategy === 'gate_recon') {
+                        $outcome->transport_reservations = ($outcome->transport_reservations ?? 0) + 1;
+                    }
+                    if (! $current || ! $pending->update(['state' => $leaseId ? 'pending' : 'sending', 'before_state' => json_encode($before), 'sent_at' => $leaseId ? null : now(),
+                        'outcome' => json_encode($outcome, JSON_THROW_ON_ERROR)])) {
                         $reason = 'Action was already reserved.';
                         throw $purchase ? new PurchaseReservationVeto($reason) : new GameException($reason);
                     }
-                    if ($purchase) {
-                        $attempt = $action->fresh();
-                    }
+                    $attempt = $action->fresh();
                 });
                 $reserved = true;
                 $action->refresh();
@@ -620,17 +624,22 @@ class ShipCommandExecutor
                     $v8 => function () use ($run, $agent, $action, &$before, $credit, $leaseId, &$refusedBeforeTransport, &$attempt) {
                         $refusedBeforeTransport = true;
                         $this->checkSaturationTransport($agent, $action, $run, $before, $credit, $leaseId, $attempt);
+                        if ($action->command !== 'buy_ship') {
+                            $attempt = clone $action;
+                        }
                         $refusedBeforeTransport = false;
                     },
                     $action->command === 'buy_ship' => function () use ($run, $agent, $action, &$refusedBeforeTransport, &$attempt) {
                         $refusedBeforeTransport = true;
                         $this->checkPurchaseTransport($agent, $action, $run, $attempt);
+                        $this->clearForAction($agent, $action, $run);
                         $this->finalPurchaseTransportCheck($attempt);
                         $refusedBeforeTransport = false;
                     },
-                    $outbound => function () use ($run, $action, &$refusedBeforeTransport) {
+                    $outbound => function () use ($run, $agent, $action, &$refusedBeforeTransport) {
                         $refusedBeforeTransport = true;
                         app(GateRecon::class)->validateOutboundIntent($run, $action);
+                        $this->clearForAction($agent, $action, $run);
                         $refusedBeforeTransport = false;
                     },
                     $guardedMovement => function () use ($run, $agent, $action, &$refusedBeforeTransport) {
@@ -638,14 +647,15 @@ class ShipCommandExecutor
                         $this->checkCampaignTransport($agent, $action, $run);
                         $refusedBeforeTransport = false;
                     },
-                    $scoped => function () use ($agent, $action, $run, &$refusedBeforeTransport) {
+                    default => function () use ($agent, $action, $run, &$refusedBeforeTransport) {
                         $refusedBeforeTransport = true;
                         if ($run) {
                             $this->checkCampaignTransport($agent, $action, $run);
                         } else {
                             $agent->refresh();
                             $action->refresh();
-                            if ($action->state !== ActionState::Sending || $action->expires_at->isPast() || ! empty($action->outcome['stop_requested_at'])) {
+                            if ($action->state !== ActionState::Sending || $action->reset_id !== $agent->reset_id
+                                || $action->expires_at->isPast() || ! empty($action->outcome['stop_requested_at'])) {
                                 throw new GameException('Manual action expired or stopped before transport.');
                             }
                             $this->gate->check($action->engine_session_id);
@@ -653,7 +663,6 @@ class ShipCommandExecutor
                         $this->clearForAction($agent, $action, $run);
                         $refusedBeforeTransport = false;
                     },
-                    default => null,
                 };
                 $data = $this->api->mutate($agent, $action->ship_symbol, $action->command, $action->arguments, function (array $receipt) use ($action, &$received, &$attempt) {
                     $received = true;
@@ -661,7 +670,9 @@ class ShipCommandExecutor
                 }, beforeTransport: $beforeTransport);
                 $received = true;
                 $this->saveResponseEvidence($action, $attempt, ['response' => $data, 'response_validated' => true]);
-                $this->confirm($agent, $action, $data, $before, $run, purchaseAttempt: $action->command === 'buy_ship' ? $attempt : null);
+                app(SpaceTradersClient::class)->settlementReads(
+                    fn () => $this->confirm($agent, $action, $data, $before, $run, purchaseAttempt: $action->command === 'buy_ship' ? $attempt : null)
+                );
             } catch (AcquisitionDeadlineReached $e) {
                 throw $e;
             } catch (RequestDeferred $e) {
@@ -712,8 +723,26 @@ class ShipCommandExecutor
                     }
                 }
             } catch (GameException $e) {
+                $diagnostics = [];
+                if ($e instanceof TransportFailure && $reserved) {
+                    $diagnostics = ['outcome->transport_failure' => $e->diagnostics + ['attempt' => $attempt->outcome['transport_attempt']]];
+                    try {
+                        Log::info('SpaceTraders command transport failed.', ['action_id' => $action->id, 'command' => $action->command] + $e->diagnostics);
+                    } catch (\Throwable) {
+                        // Diagnostics cannot interrupt a command's durable settlement.
+                    }
+                    if ($e->provesUnsentWrite() && ! $received && ! $refusedBeforeTransport) {
+                        if ($this->settleProvenUnsent($agent, $attempt, $run, $diagnostics)) {
+                            return;
+                        }
+                        $action->refresh();
+                        if ($action->state !== ActionState::Sending || ! $this->sendAttemptQuery($attempt)->exists()) {
+                            return;
+                        }
+                    }
+                }
                 if ($action->command === 'buy_ship') {
-                    $this->handlePurchaseFailure($agent, $attempt, $run, $e, $reserved, $received, $refusedBeforeTransport);
+                    $this->handlePurchaseFailure($agent, $attempt, $run, $e, $reserved, $received, $refusedBeforeTransport, $diagnostics);
 
                     return;
                 }
@@ -763,7 +792,7 @@ class ShipCommandExecutor
                     $this->releaseUnsent($agent, $action);
                 }
                 $outcome = ['state' => $uncertain ? ActionState::Uncertain : ActionState::Rejected,
-                    'message' => $e->getMessage(), 'api_code' => $e->apiCode, 'settled_at' => now()] + $localRefusal;
+                    'message' => $e->getMessage(), 'api_code' => $e->apiCode, 'settled_at' => now()] + $localRefusal + $diagnostics;
                 if ($surveyFallback && ! $uncertain && ! $refusedBeforeTransport && $action->state === ActionState::Sending) {
                     DB::transaction(function () use ($agent, $action, $run, $outcome, $e) {
                         app(SurveyBroker::class)->invalidateSignature($agent, $action->arguments['surveySignature'], $e->apiCode === 4224);
@@ -969,7 +998,7 @@ class ShipCommandExecutor
     }
 
     private function handlePurchaseFailure(Agent $agent, ShipAction $attempt, ?AutomationRun $run, GameException $exception,
-        bool $reserved, bool $received, bool $refusedBeforeTransport): void
+        bool $reserved, bool $received, bool $refusedBeforeTransport, array $diagnostics = []): void
     {
         if ($exception instanceof PurchaseTransportRefused) {
             return;
@@ -1026,7 +1055,7 @@ class ShipCommandExecutor
 
         $this->settlePurchaseFailure($agent, $attempt, $run, $reason,
             providerRefused: ! $received && ! $exception->uncertain && $exception->httpStatus !== null,
-            attributes: ['api_code' => $exception->apiCode]);
+            attributes: ['api_code' => $exception->apiCode] + $diagnostics);
     }
 
     private function restorePurchase(ShipAction $attempt, ?AutomationRun $run, string $reason, bool $beforeTransportProved = false,
@@ -1174,10 +1203,14 @@ class ShipCommandExecutor
         $this->assertAcquisitionOpen($run, $action);
         $safety = app(CampaignSafety::class);
         $policy = $safety->saturationPolicy($run);
-        $checkAuthority = function () use ($agent, $action, $run, $leaseId, $safety, &$before, &$attempt) {
+        $transportAttempt = $attempt->outcome['transport_attempt'];
+        $checkAuthority = function () use ($transportAttempt, $agent, $action, $run, $leaseId, $safety, &$before, &$attempt) {
             $action->refresh();
             $run->refresh();
             $this->assertAcquisitionOpen($run, $action);
+            if (($action->outcome['transport_attempt'] ?? null) !== $transportAttempt) {
+                throw new GameException('A newer attempt reserved this action.');
+            }
             $cleanup = $action->command === 'flight_mode' && ($action->arguments['flightMode'] ?? null) === 'CRUISE'
                 && $safety->positionModeAllowed($run, $agent, 'CRUISE');
             if ($action->command === 'buy_ship') {
@@ -1275,7 +1308,7 @@ class ShipCommandExecutor
             $checkAuthority();
             $context = ['receiver_snapshot' => $before['estimate']['target_ship'],
                 'receiver_reserved_units' => $estimate['receiver_reserved_units'] ?? 0];
-            $result = app(MiningCluster::class)->validateForTransport($agent, $leaseId, $action->id, $context, now()->toImmutable());
+            $result = app(MiningCluster::class)->validateForTransport($agent, $leaseId, $action->id, $context, now()->toImmutable(), $transportAttempt);
             if (! $result['ok']) {
                 throw new GameException('Transfer was refused before transport: '.$result['reason']);
             }
@@ -1563,31 +1596,115 @@ class ShipCommandExecutor
         }
     }
 
+    private function sendAttemptQuery(ShipAction $attempt): Builder
+    {
+        return $this->purchaseAttemptQuery($attempt)->where('state', ActionState::Sending)
+            ->where('outcome->transport_attempt', $attempt->outcome['transport_attempt']);
+    }
+
+    private function settleProvenUnsent(Agent $agent, ShipAction $attempt, ?AutomationRun $run, array $diagnostics): bool
+    {
+        $agentKey = 'agent-'.$agent->id;
+        if (! $this->lock->holdsExclusive($agentKey)
+            && ! ($this->lock->holdsShared($agentKey) && $this->lock->holdsExclusive('ship-'.$agent->id.'-'.$attempt->ship_symbol))) {
+            return false;
+        }
+
+        return DB::transaction(function () use ($agent, $attempt, $run, $diagnostics) {
+            $current = $this->sendAttemptQuery($attempt)->first();
+            if (! $current || $current->agent_id !== $agent->id || $current->reset_id !== $agent->fresh()?->reset_id
+                || $current->automation_run_id !== $run?->id || ! $current->sent_at || $current->api_code !== null
+                || $current->review_required || array_key_exists('local_refusal', $current->outcome ?? [])
+                || array_intersect_key($current->outcome ?? [], array_flip(self::RECEIPT_KEYS)) !== []) {
+                return false;
+            }
+
+            $reason = TransportFailure::BEFORE_SEND;
+            $attributes = $diagnostics + $this->localRefusal('transport', $reason) + ['outcome->confirmed_not_sent' => true];
+            if ($run?->plan_version === 8) {
+                $rejected = $this->rejectUnsentRunAction($agent, $current, $run, $reason, $attributes, beforeTransportProved: true, transportAttempt: $attempt);
+            } elseif ($current->command === 'buy_ship') {
+                $rejected = $this->rejectGuardedPurchase($current, $run, $reason, $attributes, false, null, null, true, false);
+            } else {
+                $rejected = $this->writePurchaseSettlement($current, ['state' => ActionState::Rejected, 'sent_at' => null,
+                    'settled_at' => now(), 'message' => $reason] + $attributes);
+                if ($rejected) {
+                    $this->releaseUnsent($agent, $current);
+                }
+            }
+            if (! $rejected) {
+                return false;
+            }
+
+            if ($run) {
+                $run->refresh();
+                $run->update(['totals->transport_presend' => true]);
+                $run->refresh();
+                $cleanup = $run->plan_version === 8 && $run->strategy === 'position' && ($run->plan['route']['mode'] ?? null) === 'DRIFT'
+                    && in_array($current->command, ['orbit', 'navigate', 'flight_mode'], true)
+                    && ($current->before_state['ship']['nav']['flightMode'] ?? null) === 'DRIFT';
+                if ($cleanup) {
+                    $current->refresh()->update(['outcome->position_cleanup_pending' => true]);
+                }
+                if ($run->active_agent_id && ! $run->stop_requested_at) {
+                    if ($cleanup) {
+                        $wake = 10;
+                        try {
+                            app(RequestBudget::class)->requireTransportAvailable();
+                        } catch (RequestDeferred $exception) {
+                            $wake = max($wake, $exception->retryAfter);
+                        }
+                        $run->update(['totals' => array_replace($run->totals, ['position_phase' => 'cleanup']),
+                            'state' => RunState::Waiting, 'blocked_reason' => null, 'next_action_at' => now()->addSeconds($wake), 'last_dispatched_at' => null]);
+                    } else {
+                        $this->block($run, $reason);
+                    }
+                }
+            }
+
+            return true;
+        });
+    }
+
     private function rejectUnsentRunAction(Agent $agent, ShipAction $action, AutomationRun $run, string $reason, array $attributes = [],
         bool $block = false, ?string $awaitReissueStage = null, ?string $deferSource = null, bool $beforeTransportProved = false,
-        bool $deactivateOnBlock = false): bool
+        bool $deactivateOnBlock = false, ?ShipAction $transportAttempt = null): bool
     {
+        if ($transportAttempt && ! $this->sendAttemptQuery($transportAttempt)->exists()) {
+            return false;
+        }
         if ($action->command === 'buy_ship') {
             return $this->rejectGuardedPurchase($action, $run, $reason,
                 $attributes + ['outcome->confirmed_not_sent' => true] + $this->localRefusal('pretransport', $reason),
                 $block, $awaitReissueStage, $deferSource, $beforeTransportProved, $deactivateOnBlock);
         }
 
-        return DB::transaction(function () use ($agent, $action, $run, $reason, $attributes, $block, $deactivateOnBlock) {
+        return DB::transaction(function () use ($agent, $action, $run, $reason, $attributes, $block, $deactivateOnBlock, $transportAttempt) {
             $action->refresh();
+            if ($transportAttempt && ! $this->sendAttemptQuery($transportAttempt)->exists()) {
+                return false;
+            }
             if ($action->automation_run_id !== $run->id
                 || ! in_array($action->state, [ActionState::Preview, ActionState::Pending, ActionState::Sending], true)
                 || self::hasReceiptEvidence($action)) {
                 return false;
             }
             $run->refresh();
+            $settlement = ['state' => ActionState::Rejected, 'sent_at' => null, 'settled_at' => now(), 'message' => $reason]
+                + $attributes + ['outcome->confirmed_not_sent' => true] + $this->localRefusal('pretransport', $reason);
+            if ($transportAttempt && ! $this->writePurchaseSettlement($action, $settlement)) {
+                return false;
+            }
             $this->releaseUnsent($agent, $action, keepCorridor: ! in_array($run->state, [RunState::Stopped, RunState::Completed], true));
-            $action->update(['state' => ActionState::Rejected, 'sent_at' => null, 'settled_at' => now(), 'message' => $reason]
-                + $attributes + ['outcome->confirmed_not_sent' => true] + $this->localRefusal('pretransport', $reason));
+            if (! $transportAttempt) {
+                $action->update($settlement);
+            }
             if ($block) {
                 $this->block($run, $reason, deactivate: $deactivateOnBlock);
             }
-            $this->releaseEmptyRunHolds($agent, $run->refresh());
+            if (! $transportAttempt) {
+                $this->releaseEmptyRunHolds($agent, $run->refresh());
+            }
 
             return true;
         });
@@ -1698,7 +1815,7 @@ class ShipCommandExecutor
         $queued = $this->isQueued($current);
         $receipt = self::hasReceiptEvidence($current);
         if ($receipt || ($queued && $current->sent_at !== null) || (! $queued && ! $beforeTransportProved && ! $providerRefused)) {
-            $evidence = array_intersect_key($attributes, ['outcome->stop_requested_at' => true, 'api_code' => true]);
+            $evidence = array_intersect_key($attributes, ['outcome->stop_requested_at' => true, 'outcome->transport_failure' => true, 'api_code' => true]);
             if (! $this->writePurchaseSettlement($current, ['state' => ActionState::Uncertain,
                 'message' => $queued || ($receipt && $beforeTransportProved) ? $this->reconciliationMessage($current) : $reason,
                 'settled_at' => now()] + $evidence)) {
@@ -1721,7 +1838,7 @@ class ShipCommandExecutor
         $agent = Agent::findOrFail($current->agent_id);
         $run = AutomationRun::find($current->automation_run_id);
         $this->releaseUnsent($agent, $current, keepCorridor: ! in_array($run?->state, [RunState::Stopped, RunState::Completed], true));
-        if ($run && $expiry === []) {
+        if ($run && $expiry === [] && ($attributes['outcome->transport_failure']['phase'] ?? null) !== 'pre_send') {
             $this->releaseEmptyRunHolds($agent, $run);
         }
 
@@ -1923,6 +2040,9 @@ class ShipCommandExecutor
                     $totals['empty_cutoff_exit'] = true;
                 }
                 $totals['elapsed_seconds'] = max(1, (int) ($run->started_at?->diffInSeconds(now()) ?? 1));
+                if ($run->active_agent_id) {
+                    app(PositionCleanup::class)->preserve($run);
+                }
                 $run->update(['totals' => $totals, 'state' => RunState::Completed, 'active_agent_id' => null, 'next_action_at' => null]);
                 $this->releaseEmptyRunHolds($agent, $run);
 
@@ -1967,10 +2087,229 @@ class ShipCommandExecutor
         return ['outcome->local_refusal' => ['at' => now()->utc()->toIso8601String(), 'stage' => $stage, 'message' => $message]];
     }
 
-    private function confirm(Agent $agent, ShipAction $action, array $data, array $before, ?AutomationRun $run, ?array $transferEvidence = null, ?ShipAction $purchaseAttempt = null): void
+    public function unchangedUncertainty(ShipAction $action): Builder
+    {
+        return $this->purchaseAttemptQuery($action)->where('state', ActionState::Uncertain)->where('review_required', false)
+            ->where('before_state', $action->getRawOriginal('before_state'))->where('outcome', $action->getRawOriginal('outcome'))
+            ->where('arguments', $action->getRawOriginal('arguments'))->where('updated_at', $action->getRawOriginal('updated_at'));
+    }
+
+    public function settlementLease(Agent $agent, ShipAction $action): ?object
+    {
+        if ($action->command !== 'transfer') {
+            return null;
+        }
+
+        $lease = $this->linkedTransferLease($agent, $action);
+        if (! $lease || $lease->ship_action_id !== $action->id || ! in_array($lease->state, ['sending', 'uncertain'], true)
+            || ($action->before_state['estimate']['transfer_lease_id'] ?? null) !== $lease->id) {
+            return null;
+        }
+
+        return $lease;
+    }
+
+    public function bundleShipSymbols(ShipAction $action): array
+    {
+        $delivered = $action->command === 'buy_ship' && ($action->outcome['response_validated'] ?? null) === true
+            ? $action->outcome['response']['ship']['symbol'] ?? null : null;
+        $target = $action->command === 'transfer' ? $action->arguments['targetShip'] ?? null : null;
+
+        return array_values(array_unique(array_filter([$action->ship_symbol, $target, $delivered],
+            fn ($symbol) => $this->isTradeEvidenceSymbol($symbol, self::SHIP_SYMBOL_PATTERN))));
+    }
+
+    /** Commit an authoritative proof using the caller's bundle locks and SQLite writer. */
+    public function confirmFromBundle(Agent $agent, ShipAction $action, ReconcileSamples $samples, ?object $lease): ?string
+    {
+        $run = $action->automation_run_id === null ? null : AutomationRun::find($action->automation_run_id);
+        if (! $action->sent_at || ($action->automation_run_id !== null && (! $run || $run->agent_id !== $agent->id
+            || $run->reset_id !== $action->reset_id || $run->ship_symbol !== $action->ship_symbol))) {
+            return null;
+        }
+        $before = $action->before_state;
+        if (! is_int($before['credits'] ?? null)) {
+            return null;
+        }
+        $receipts = array_intersect_key($action->outcome ?? [], array_flip(self::RECEIPT_KEYS));
+        $actor = $samples->ship($action->ship_symbol);
+        $target = $samples->ship($action->arguments['targetShip'] ?? '');
+        $credit = CampaignSafety::isCreditCommand($action->command);
+        if ($this->competingWrite($action, $credit) || ($action->ship_symbol !== '' && ! $actor)) {
+            return null;
+        }
+        foreach ($samples->ships as $symbol => $sample) {
+            if (Ship::where('agent_id', $agent->id)->where('symbol', $symbol)->where('observed_at', '>', $sample['observed_at'])->exists()) {
+                return null;
+            }
+        }
+
+        if ($credit && ($samples->credits === null || app(StateChain::class)->hasUnresolvedCreditAction($agent, $action->id))) {
+            return null;
+        }
+        if ($run?->plan_version === 8 && $credit) {
+            $reservations = DB::table('credit_reservations')->where('ship_action_id', $action->id)
+                ->whereIn('state', ['reserved', 'pending', 'sending', 'uncertain'])->get();
+            if ($reservations->count() !== 1 || $reservations[0]->agent_id !== $agent->id || $reservations[0]->reset_id !== $action->reset_id) {
+                return null;
+            }
+        }
+        if ($action->command === 'transfer' && (! $lease || $run?->plan_version !== 8 || ! $actor || ! $target
+            || ! $this->exactTransferLot($before['ship'] ?? [], $actor, $lease, -1)
+            || ! $this->exactTransferLot($before['estimate']['target_ship'] ?? [], $target, $lease, 1))) {
+            return null;
+        }
+        if ($receipts !== []) {
+            if ($run?->plan_version !== 8 || ($receipts['response_validated'] ?? null) !== true || ! is_array($receipts['response'] ?? null)) {
+                return null;
+            }
+            $data = $this->api->validateMutationReceipt($agent, $action->ship_symbol, $action->command, $action->arguments, $receipts['response']);
+            if ($action->command === 'navigate') {
+                if (! is_int($before['estimate']['fuel_estimate'] ?? null)) {
+                    return null;
+                }
+                $this->assertNavigationReceiptTime($action, $data['nav']['route']);
+            }
+            $receiptShip = $data['ship']['symbol'] ?? $action->ship_symbol;
+            $observed = $samples->ship($receiptShip);
+            if (($credit && ($data['agent']['credits'] ?? null) !== $samples->credits)
+                || ($receiptShip !== '' && (! $observed || ! $this->receiptMatchesObservation($action, $data, $observed)))) {
+                return null;
+            }
+            $source = 'retained_validated_receipt';
+        } elseif ($lease) {
+            $source = 'observed_exact_transfer';
+            $data = ['cargo' => $actor['cargo'], 'targetCargo' => $target['cargo']];
+        } else {
+            $status = match ($action->command) {
+                'dock' => 'DOCKED',
+                'orbit' => 'IN_ORBIT',
+                default => null,
+            };
+            if (! $status || ! $actor || $actor['nav']['status'] !== $status || ($before['ship']['symbol'] ?? null) !== $action->ship_symbol
+                || $actor['nav']['systemSymbol'] !== ($before['ship']['nav']['systemSymbol'] ?? null)
+                || $actor['nav']['waypointSymbol'] !== ($before['ship']['nav']['waypointSymbol'] ?? null)) {
+                return null;
+            }
+            $source = 'observed_stationary_state';
+            $data = ['nav' => $actor['nav']];
+        }
+
+        $this->confirm($agent, $action, $data, $before, $run, transferEvidence: $lease ? ['ship' => $actor, 'target_ship' => $target] : null,
+            purchaseAttempt: $action->command === 'buy_ship' ? clone $action : null, samples: $samples);
+        if ($action->refresh()->state !== ActionState::Confirmed) {
+            throw new GameException('The action changed before recovery confirmation.');
+        }
+        foreach ($samples->ships as $sample) {
+            $this->sync->saveFullShip($agent, $sample['snapshot'], 'auto_reconcile', $sample['observed_at']);
+        }
+        if ($run) {
+            $run->refresh();
+            if (! $this->continueRecoveredCleanup($agent, $action, $run)) {
+                app(PositionCleanup::class)->preserve($run);
+                if ($run->active_agent_id) {
+                    app(AutomationRunner::class)->stop($run);
+                }
+            }
+        }
+
+        return $source;
+    }
+
+    private function continueRecoveredCleanup(Agent $agent, ShipAction $action, AutomationRun $run): bool
+    {
+        if ($run->plan_version !== 8 || $run->active_agent_id !== $agent->id || $run->stop_requested_at
+            || $run->state === RunState::Stopping) {
+            return false;
+        }
+
+        $totals = array_replace($run->totals, ['position_phase' => 'cleanup']);
+        if ($action->outcome['position_review_pending'] ?? false) {
+            $totals['position_arrival_review_action'] = $action->id;
+        }
+        $cleanup = clone $run;
+        $cleanup->totals = $totals;
+        if (! app(CampaignSafety::class)->canContinuePositionCleanup($cleanup, $agent)) {
+            return false;
+        }
+
+        $action->update(['outcome->position_cleanup_pending' => true]);
+        $run->update(['totals' => $totals, 'state' => RunState::Running, 'blocked_reason' => null,
+            'next_action_at' => now(), 'last_dispatched_at' => null]);
+
+        return true;
+    }
+
+    private function receiptMatchesObservation(ShipAction $action, array $data, array $ship): bool
+    {
+        $receipt = $data['ship'] ?? $data;
+        if (isset($receipt['cargo']) && (! is_array($receipt['cargo']['inventory'] ?? null)
+            || MiningPlanner::inventory(['cargo' => $receipt['cargo']]) != MiningPlanner::inventory($ship))) {
+            return false;
+        }
+        if (isset($receipt['fuel']['current']) && $receipt['fuel']['current'] !== $ship['fuel']['current']) {
+            return false;
+        }
+        if (isset($receipt['nav'])) {
+            $fields = ['systemSymbol', 'waypointSymbol', 'flightMode'];
+            if ($action->command !== 'navigate') {
+                $fields[] = 'status';
+            }
+            foreach ($fields as $field) {
+                if (! isset($receipt['nav'][$field]) || $ship['nav'][$field] !== $receipt['nav'][$field]) {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private function exactTransferLot(array $before, array $after, object $lease, int $direction): bool
+    {
+        if (($before['symbol'] ?? null) !== $after['symbol'] || ! isset($before['cargo']['inventory'])
+            || ($before['nav']['waypointSymbol'] ?? null) !== $lease->waypoint || $after['nav']['waypointSymbol'] !== $lease->waypoint) {
+            return false;
+        }
+        $expected = MiningPlanner::inventory($before);
+        $expected[$lease->good] = ($expected[$lease->good] ?? 0) + $direction * $lease->units;
+        $expected = array_filter($expected);
+        $observed = array_filter(MiningPlanner::inventory($after));
+        ksort($expected);
+        ksort($observed);
+
+        return $expected === $observed;
+    }
+
+    private function competingWrite(ShipAction $action, bool $credit): bool
+    {
+        $ships = $this->bundleShipSymbols($action);
+        $overlap = ShipAction::where('agent_id', $action->agent_id)->where('reset_id', $action->reset_id)->whereKeyNot($action->id)
+            ->where(fn (Builder $query) => $query->where('outcome->confirmed_not_sent', '!=', true)->orWhereNull('outcome->confirmed_not_sent'))
+            ->where(fn (Builder $query) => $query->where(function (Builder $query) use ($action) {
+                $query->whereNotNull('sent_at')->where(fn (Builder $query) => $query->where('sent_at', '>=', $action->sent_at)
+                    ->orWhereNull('settled_at')->orWhere('settled_at', '>=', $action->sent_at)->orWhereIn('state', ['pending', 'sending', 'uncertain']));
+            })->orWhereIn('state', ['sending', 'uncertain'])->orWhere(function (Builder $query) {
+                $query->where('state', 'pending')->where(fn (Builder $query) => $query->whereNotNull('outcome->response_received_at')
+                    ->orWhereNotNull('outcome->response')->orWhereNotNull('outcome->body_sha256'));
+            }));
+
+        return $overlap->where(function (Builder $query) use ($ships, $credit) {
+            $query->whereIn('ship_symbol', $ships)->orWhereIn('arguments->targetShip', $ships)
+                ->orWhereNotIn('command', [...CampaignSafety::SHIP_COMMANDS, ...CampaignSafety::CREDIT_COMMANDS, 'transfer', 'buy_ship']);
+            if ($credit) {
+                $query->orWhereNotIn('command', [...CampaignSafety::SHIP_COMMANDS, 'transfer']);
+            }
+        })->exists();
+    }
+
+    private function confirm(Agent $agent, ShipAction $action, array $data, array $before, ?AutomationRun $run, ?array $transferEvidence = null, ?ShipAction $purchaseAttempt = null, ?ReconcileSamples $samples = null): void
     {
         $v8 = $run?->plan_version === 8;
         if ($action->command === 'scrap') {
+            if ($samples) {
+                throw new GameException('Scrap requires independent operator verification.');
+            }
             $this->confirmScrap($agent, $action, $data, $before);
 
             return;
@@ -2009,7 +2348,7 @@ class ShipCommandExecutor
                 throw new GameException('Equipment multiplicity differs from the reserved action.', uncertain: true);
             }
             // Only a fresh full ship can establish capacities and all dependent capabilities after outfitting.
-            $actualShip = $this->api->ship($agent, $action->ship_symbol);
+            $actualShip = $samples ? $samples->corroboratedShip($action->ship_symbol) : $this->api->ship($agent, $action->ship_symbol);
             if ($actualShip[$field] !== $data[$field] || $actualShip['cargo'] !== $data['cargo']) {
                 throw new GameException('Fresh ship and equipment response disagree. Retained response requires review.', uncertain: true);
             }
@@ -2111,7 +2450,7 @@ class ShipCommandExecutor
                 }
             }
             try {
-                $fresh = $this->api->ship($agent, $action->ship_symbol, fresh: $navigate);
+                $fresh = $samples ? $samples->corroboratedShip($action->ship_symbol) : $this->api->ship($agent, $action->ship_symbol, fresh: $navigate);
                 if ($navigate && $fresh['nav']['waypointSymbol'] !== $action->arguments['waypointSymbol']) {
                     throw new GameException('Fresh ship navigation does not corroborate the approved hop.', uncertain: true);
                 }
@@ -2165,7 +2504,10 @@ class ShipCommandExecutor
         if (in_array($action->command, ['buy', 'sell'], true) && (($data['transaction']['units'] ?? null) !== $action->arguments['units'] || ($data['transaction']['tradeSymbol'] ?? null) !== $action->arguments['symbol'])) {
             throw new GameException('Trade response does not match the reserved intent.', uncertain: true);
         }
-        DB::transaction(function () use ($agent, $action, $data, $before, $actualShip, $credits, $price, $delta, $discrepancy, $fuelDiscrepancy, $configurationMismatch, $cooldownDiscrepancy, $run, $target, $creditReceipt, $v8, $lateDrift, $sourceTransferSample, $purchaseAttempt) {
+        DB::transaction(function () use ($agent, $action, $data, $before, $actualShip, $credits, $price, $delta, $discrepancy, $fuelDiscrepancy, $configurationMismatch, $cooldownDiscrepancy, $run, $target, $creditReceipt, $v8, $lateDrift, $sourceTransferSample, $purchaseAttempt, $samples) {
+            if ($samples && ! $this->unchangedUncertainty($action)->exists()) {
+                throw new GameException('The uncertainty changed before confirmation.');
+            }
             $action->refresh();
             if ($action->state === ActionState::Confirmed || ($purchaseAttempt && ! $this->purchaseAttemptQuery($purchaseAttempt)->exists())) {
                 return;
@@ -2200,7 +2542,8 @@ class ShipCommandExecutor
                 if ($v8) {
                     $chain->recordFullShip($agent, $target, now()->toImmutable(), 'transfer_receiver_get');
                     $leaseId = $before['estimate']['transfer_lease_id'];
-                    $result = app(MiningCluster::class)->settleLease($agent, $leaseId, true, true);
+                    $cluster = app(MiningCluster::class);
+                    $result = $samples ? $cluster->settleLockedLease($agent, $leaseId, true, true) : $cluster->settleLease($agent, $leaseId, true, true);
                     if ($result['state'] !== 'confirmed') {
                         throw new GameException('Verified cargo transfer could not settle its lease.', uncertain: true);
                     }
@@ -2309,9 +2652,30 @@ class ShipCommandExecutor
                     'reported_consumed' => $data['fuel']['consumed'] ?? null, 'server_route' => $actualShip['nav']['route'], 'events' => $data['events'] ?? []];
                 $this->sync->observe($agent, 'travel', $actualShip['symbol'], $outcome['travel'], 'navigation', $actualShip['symbol']);
             }
+            $positionDrift = $v8 && $run->strategy === 'position' && $action->command === 'navigate'
+                && ($before['estimate']['route']['mode'] ?? null) === 'DRIFT' && ($actualShip['nav']['flightMode'] ?? null) !== 'CRUISE';
+            if ($positionDrift) {
+                $outcome['position_cleanup_pending'] = true;
+            }
             $positionReview = $v8 && $run->strategy === 'position' && ($lateDrift || ($fuelDiscrepancy && ($before['estimate']['route']['mode'] ?? null) === 'DRIFT'));
+            if ($positionReview) {
+                $outcome['position_review_pending'] = true;
+            }
             $reviewRequired = ($discrepancy && ! $positionReview) || ($configurationMismatch && in_array($run?->strategy, [...CampaignProbeBootstrap::STRATEGIES, 'buy_fleet'], true));
-            $action->update(['state' => ActionState::Confirmed, 'review_required' => $reviewRequired, 'outcome' => array_merge($action->fresh()->outcome ?? [], $outcome), 'settled_at' => now(), 'message' => $fuelDiscrepancy ? 'Actual fuel differed from the approved prediction. Reconcile and replan before further commands.' : ($discrepancy ? (ExplorationPolicy::command($action->command) ? 'Exploration exceeded the cooldown review threshold or changed credits unexpectedly. Review before further work.' : 'Execution differed from approved quote or reserve. Further work is paused.') : 'Confirmed by SpaceTraders.')]);
+            $confirmation = ['state' => ActionState::Confirmed, 'review_required' => $reviewRequired, 'outcome' => array_merge($action->outcome ?? [], $outcome), 'settled_at' => now(), 'message' => $fuelDiscrepancy ? 'Actual fuel differed from the approved prediction. Reconcile and replan before further commands.' : ($discrepancy ? (ExplorationPolicy::command($action->command) ? 'Exploration exceeded the cooldown review threshold or changed credits unexpectedly. Review before further work.' : 'Execution differed from approved quote or reserve. Further work is paused.') : 'Confirmed by SpaceTraders.')];
+            if ($samples) {
+                $cas = $this->unchangedUncertainty($action);
+                if ($cas->update($action->fill($confirmation)->getDirty()) !== 1) {
+                    throw new GameException('The uncertainty changed before confirmation.');
+                }
+                $action->refresh();
+            } else {
+                $action->update($confirmation);
+            }
+            if ($action->command === 'flight_mode' && ($action->arguments['flightMode'] ?? null) === 'CRUISE'
+                && ($actualShip['nav']['flightMode'] ?? null) === 'CRUISE') {
+                app(PositionCleanup::class)->restore($agent, $action->ship_symbol);
+            }
             if ($actualShip) {
                 $chain->releaseRecoveryFuelHoldIfEmpty($agent, $actualShip['symbol'], $newerShip?->snapshot ?? $actualShip);
             }
@@ -2320,7 +2684,7 @@ class ShipCommandExecutor
                 $this->sync->observe($agent, 'contract', $data['contract']['id'], $data['contract']);
             }
             if ($run) {
-                app(CreditAccounting::class)->apply($run, $action, $action->command === 'buy_ship' ? $before['ship'] : $actualShip, $outcome, $delta, $price);
+                app(CreditAccounting::class)->apply($run, $action, $action->command === 'buy_ship' ? $before['ship'] : $actualShip, $outcome, $delta, $price, recovering: $samples !== null);
                 if ($v8 && $run->strategy === 'trade') {
                     $index = (int) ($action->arguments['leg_index'] ?? 0);
                     if ($action->command === 'buy') {
@@ -2330,19 +2694,23 @@ class ShipCommandExecutor
                         }
                     } elseif ($action->command === 'sell' && ($run->totals['leg_index'] ?? 0) > $index) {
                         $chain->releaseRunHolds($agent, $run->id, 'trade_lot');
-                        app(AutomationRunner::class)->reserveTradeLot($agent, $run, $run->plan, $index + 1);
+                        if (! $samples) {
+                            app(AutomationRunner::class)->reserveTradeLot($agent, $run, $run->plan, $index + 1);
+                        }
                     }
                 }
                 if ($action->command === 'buy_ship') {
                     app(CampaignProbeBootstrap::class)->recordDelivery($action);
                 }
-                if ($v8 && $action->command === 'navigate' && $actualShip['nav']['status'] === 'IN_TRANSIT') {
+                if (! $samples && $v8 && $action->command === 'navigate' && $actualShip['nav']['status'] === 'IN_TRANSIT') {
                     $run->update(['next_action_at' => CarbonImmutable::parse($actualShip['nav']['route']['arrival'])->addSecond()]);
                 }
-                if ($positionReview) {
+                if ($positionReview && ! $samples && $run->active_agent_id && ! $run->stop_requested_at) {
                     $run->refresh();
                     $run->update(['totals' => array_replace($run->totals, ['position_phase' => 'cleanup', 'position_arrival_review_action' => $action->id]),
                         'state' => RunState::Running, 'blocked_reason' => null]);
+                } elseif ($positionReview && ! $samples) {
+                    app(PositionCleanup::class)->preserve($run);
                 }
                 if ($v8 && $action->command === 'flight_mode' && $actualShip['nav']['flightMode'] === 'CRUISE'
                     && ($reviewId = $run->fresh()->totals['position_arrival_review_action'] ?? null)) {
@@ -2439,7 +2807,7 @@ class ShipCommandExecutor
         $budget = app(RequestBudget::class);
         $priority = RequestBudget::agentCaps() !== [] || $budget->isDraining($agent->name) ? 'settlement' : 'critical';
 
-        return $this->locked($agent, function () use ($agent, $action) {
+        return $this->locked($agent, fn () => app(SpaceTradersClient::class)->settlementReads(function () use ($agent, $action) {
             $action->refresh();
             if (! $action->review_required && ! in_array($action->state, [ActionState::Uncertain, ActionState::Sending], true)) {
                 return $action;
@@ -2504,7 +2872,7 @@ class ShipCommandExecutor
                 'outcome' => array_merge($action->outcome ?? [], $evidence), 'message' => $knownOutcome ? 'Confirmed transaction retained. Review the price discrepancy and fresh evidence before takeover.' : ($idempotentSettled ? 'Idempotent navigation state reconciled.' : 'Fresh state recorded. Outcome cannot be proven automatically; inspect evidence and acknowledge before takeover.'), 'settled_at' => now()]);
 
             return $action;
-        }, priority: $priority);
+        }), priority: $priority);
     }
 
     public function acknowledgeUncertain(Agent $agent, ShipAction $action, string $note = ''): ShipAction
@@ -2569,6 +2937,9 @@ class ShipCommandExecutor
                         ->orWhere('ship_symbol', CampaignProbeBootstrap::deliveredShip($action))));
                 $stoppedRuns = $runs->lockForUpdate()->get();
                 $allowances = $stoppedRuns->pluck('plan.mesh_allowance')->filter()->unique();
+                foreach ($stoppedRuns as $retiring) {
+                    app(PositionCleanup::class)->preserve($retiring);
+                }
                 $runs->update(['state' => 'stopped', 'stop_requested_at' => now(), 'active_agent_id' => null, 'blocked_reason' => 'Unresolved adjustment acknowledged. New preview required.']);
                 DB::afterCommit(function () use ($allowances) {
                     foreach ($allowances as $allowance) {
@@ -2807,9 +3178,17 @@ class ShipCommandExecutor
 
     public function block(AutomationRun $run, string $reason, bool $deactivate = false): void
     {
-        if (! AutomationRun::whereKey($run->id)->withActiveAuthority($run->agent_id)
-            ->update(['state' => RunState::Blocked, 'blocked_reason' => $reason]
-                + ($deactivate ? ['active_agent_id' => null, 'next_action_at' => null] : []))) {
+        $changed = DB::transaction(function () use ($run, $reason, $deactivate) {
+            $changed = AutomationRun::whereKey($run->id)->withActiveAuthority($run->agent_id)
+                ->update(['state' => RunState::Blocked, 'blocked_reason' => $reason]
+                    + ($deactivate ? ['active_agent_id' => null, 'next_action_at' => null] : []));
+            if ($changed && $deactivate) {
+                app(PositionCleanup::class)->preserve($run);
+            }
+
+            return $changed;
+        });
+        if (! $changed) {
             return;
         }
         $ship = Ship::where('agent_id', $run->agent_id)->where('symbol', $run->ship_symbol)->first()?->snapshot;

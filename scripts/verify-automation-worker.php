@@ -16,6 +16,7 @@ use App\Models\AutomationRun;
 use App\Models\LocalEngine;
 use App\Models\ShipAction;
 use Illuminate\Contracts\Console\Kernel;
+use Illuminate\Queue\MaxAttemptsExceededException;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Symfony\Component\Process\Process;
@@ -31,7 +32,12 @@ if ($case === null) {
     foreach (['complete', 'contract_accept', 'buy', 'contract_deliver', 'contract_fulfill'] as $scenario) {
         $process = new Process([PHP_BINARY, __FILE__, '--case='.$scenario], $root);
         $process->setTimeout(120)->mustRun();
-        echo $process->getOutput();
+        $output = $process->getOutput();
+        if (! str_starts_with($output, 'PASS '.$scenario.';')) {
+            fwrite(STDERR, $output.$process->getErrorOutput());
+            exit(1);
+        }
+        echo $output;
     }
     exit(0);
 }
@@ -46,6 +52,7 @@ foreach ($env as $key => $value) {
 }
 $app = require $root.'/bootstrap/app.php';
 $app->make(Kernel::class)->bootstrap();
+config(['gameplay.inline_execute' => false]);
 $agent = Agent::firstOrFail();
 $file = $env['SPACETRADERS_FIXTURE_PATH'];
 $steps = [];
@@ -86,13 +93,20 @@ function pulse(): void
     }
     LocalEngine::whereKey(1)->update(['state' => 'running', 'gate_open' => true, 'heartbeat_at' => now(), 'processes' => json_encode(['supervisor' => getmypid(), 'worker' => getmypid(), 'scheduler' => getmypid()])]);
 }
+function ownedWorker(): Process
+{
+    global $root, $env;
+    $session = LocalEngine::findOrFail(1)->session_id;
+    $workerEnv = array_replace($env, ['SPACETRADERS_ENGINE_WORKER_SESSION' => $session]);
+
+    return new Process([PHP_BINARY, 'artisan', 'queue:work', 'database', '--queue=spacetraders', '--stop-when-empty', '--sleep=0', '--tries=1', '--timeout=120'], $root, $workerEnv);
+}
 function finiteWorkers(): void
 {
-    global $root, $directory, $env;
     pulse();
     $workers = [];
     for ($i = 0; $i < 2; $i++) {
-        $process = new Process([PHP_BINARY, 'artisan', 'queue:work', 'database', '--queue=spacetraders', '--stop-when-empty', '--sleep=0', '--tries=1', '--timeout=120'], $root, $env);
+        $process = ownedWorker();
         $process->setTimeout(30)->start();
         $workers[] = $process;
     }
@@ -157,7 +171,7 @@ if ($case === 'complete') {
     $world['failure'] = 'pause_after';
     file_put_contents($file, json_encode($world));
     ExecuteShipCommand::dispatch($target->id);
-    $worker = new Process([PHP_BINARY, 'artisan', 'queue:work', 'database', '--queue=spacetraders', '--stop-when-empty', '--sleep=0', '--tries=1', '--timeout=120'], $root, $env);
+    $worker = ownedWorker();
     $worker->start();
     try {
         $deadline = microtime(true) + 8;
@@ -194,6 +208,15 @@ if ($case === 'complete') {
     finiteWorkers();
     checkAutomation(count(readWorld($file)['writes']) === $writes, 'Engine session restart cannot replay uncertain work');
 }
-checkAutomation(DB::table('failed_jobs')->count() === 0, 'No failed jobs in the disposable queue');
+$failed = DB::table('failed_jobs')->get();
+if ($case === 'complete') {
+    checkAutomation($failed->isEmpty(), 'No failed jobs in the disposable queue');
+} else {
+    // Laravel quarantines the killed sender because it counts crashes against maxExceptions.
+    checkAutomation($failed->count() === 1
+        && (json_decode($failed->first()->payload, true)['displayName'] ?? null) === ExecuteShipCommand::class
+        && str_starts_with($failed->first()->exception, MaxAttemptsExceededException::class),
+        'Only the killed sender job was quarantined');
+}
 file_put_contents($directory.'/automation-worker-result.json', json_encode(['case' => $case, 'passed' => true, 'steps' => $steps], JSON_PRETTY_PRINT));
 echo 'PASS '.$case.'; '.count($steps).' checks. Owned offline evidence: '.$directory."\n";

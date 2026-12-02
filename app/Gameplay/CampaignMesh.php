@@ -365,7 +365,7 @@ class CampaignMesh
 
     public static function dispatchFailure(string $reason): bool
     {
-        return ! preg_match('/Mesh G3 floor|Mesh (movement|pool) authority|Mesh destination is occupied|authority|allowance|request budget|reconcil|uncertain|campaign cutoff|freshness|expired|stopped|purchase cutoff|run cutoff/i', $reason);
+        return $reason !== TransportFailure::BEFORE_SEND && ! preg_match('/Mesh G3 floor|Mesh (movement|pool) authority|Mesh destination is occupied|authority|allowance|request budget|reconcil|uncertain|campaign cutoff|freshness|expired|stopped|purchase cutoff|run cutoff/i', $reason);
     }
 
     public const YARD_WORK = ['yard', 'purchase', 'hauler_purchase', 'buy_fleet'];

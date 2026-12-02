@@ -31,16 +31,16 @@ class CreditAccounting
             'credits' => $delta, 'confirmed_at' => now()]);
     }
 
-    public function apply(AutomationRun $run, ShipAction $action, array $ship, array $outcome, int $delta, int $price): void
+    public function apply(AutomationRun $run, ShipAction $action, array $ship, array $outcome, int $delta, int $price, bool $recovering = false): void
     {
-        DB::transaction(function () use ($run, $action, $ship, $outcome, $delta, $price) {
+        DB::transaction(function () use ($run, $action, $ship, $outcome, $delta, $price, $recovering) {
             $locked = AutomationRun::whereKey($run->id)->lockForUpdate()->firstOrFail();
-            $this->applyReceipt($locked, $action, $ship, $outcome, $delta, $price);
+            $this->applyReceipt($locked, $action, $ship, $outcome, $delta, $price, $recovering);
         });
         $run->refresh();
     }
 
-    private function applyReceipt(AutomationRun $run, ShipAction $action, array $ship, array $outcome, int $delta, int $price): void
+    private function applyReceipt(AutomationRun $run, ShipAction $action, array $ship, array $outcome, int $delta, int $price, bool $recovering = false): void
     {
         $totals = $run->totals;
         $v8 = ($run->plan['plan_version'] ?? $run->plan_version) === 8 || isset($run->plan['legs']);
@@ -128,7 +128,9 @@ class CreditAccounting
         if (($outcome['price_discrepancy'] ?? false) || ($outcome['fuel_discrepancy'] ?? false) || ! empty($outcome['configuration_mismatch']) || (isset($run->plan['max_fuel']) && ($totals['travel_fuel'] ?? 0) > $run->plan['max_fuel']) || $totals['spending'] > $run->plan['max_spend'] || ($totals['no_progress'] ?? 0) >= 1 || ! empty($totals['leg_short_sale']) || $totals['credit_delta'] < -$run->plan['max_loss']) {
             $block = ['state' => 'blocked', 'blocked_reason' => ! empty($outcome['configuration_mismatch']) ? 'Delivered ship configuration differed from the approved offer. Review required.' : 'Execution price, spending, loss or no-progress limit reached.'];
         }
-        if ($action->command === 'buy_ship') {
+        if ($recovering) {
+            $run->update(['totals' => $totals]);
+        } elseif ($action->command === 'buy_ship') {
             $run->update(['totals' => $totals]);
             AutomationRun::whereKey($run->id)->withActiveAuthority($run->agent_id)->update($wake + $block);
             $run->refresh();
