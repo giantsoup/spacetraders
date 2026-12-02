@@ -20,7 +20,7 @@ final class CampaignUncertaintyResume
 
     public function binding(CampaignGrant $grant, ?CampaignEpisode $episode, ?Agent $agent): array
     {
-        if (! $agent?->reset_id || ! app(HostLock::class)->holdsExclusive('agent-'.$agent->id)) {
+        if (! $agent?->reset_id) {
             return [];
         }
         $control = app(CampaignControl::class);
@@ -119,15 +119,20 @@ final class CampaignUncertaintyResume
     {
         $key = self::PREFIX.$pauseEventId;
         $locks = app(HostLock::class);
+        try {
+            $engineSession = app(EngineGate::class)->session();
+        } catch (GameException) {
+            throw new RequestDeferred('Engine authority is unavailable for automatic resume.', 5, 'resume_engine');
+        }
 
-        return $locks->scoped('campaign', function () use ($key, $locks, $deadline) {
+        return $locks->scoped('campaign', function () use ($key, $locks, $deadline, $engineSession) {
             $candidate = $this->candidate($key);
             if (! $candidate || $candidate['status'] !== 'pending' || $candidate['expires_at'] <= now()->timestamp
                 || $candidate['next_eligible_at'] > now()->timestamp) {
                 return false;
             }
 
-            return $locks->scoped('agent-'.$candidate['agent_id'], function () use ($key, $candidate, $deadline, $locks) {
+            return $locks->scoped('agent-'.$candidate['agent_id'], function () use ($key, $candidate, $deadline, $locks, $engineSession) {
                 $this->checkTime($deadline);
                 $scope = $this->authority($candidate);
                 if (! $scope) {
@@ -156,7 +161,7 @@ final class CampaignUncertaintyResume
                 }
                 $episodes = array_filter([$episode, $primary ? app(CampaignControl::class)->currentEpisode($primary, $agent) : null]);
                 usort($episodes, fn (CampaignEpisode $left, CampaignEpisode $right) => $left->id <=> $right->id);
-                $harvest = fn () => $this->harvestAndResume($key, $candidate, $scope, $episodes, $deadline);
+                $harvest = fn () => $this->harvestAndResume($key, $candidate, $scope, $episodes, $deadline, $engineSession);
                 foreach (array_reverse($episodes) as $target) {
                     $next = $harvest;
                     $harvest = fn () => $locks->scoped('campaign-results-'.$target->id, $next, 0);
@@ -167,7 +172,7 @@ final class CampaignUncertaintyResume
         }, 0);
     }
 
-    private function harvestAndResume(string $key, array $candidate, array $scope, array $episodes, int $deadline): bool
+    private function harvestAndResume(string $key, array $candidate, array $scope, array $episodes, int $deadline, ?string $engineSession): bool
     {
         $trade = app(CampaignTrade::class);
         $harvest = [];
@@ -175,20 +180,26 @@ final class CampaignUncertaintyResume
         $complete = true;
         foreach ($episodes as $episode) {
             $this->checkTime($deadline);
-            $snapshot = $trade->resultInputs($episode);
-            $version = hash('sha256', $this->encode($snapshot));
-            $saved = $candidate['harvest_progress'][$episode->id] ?? [];
-            $after = ($saved['snapshot'] ?? null) === $version ? $saved['after_id'] : 0;
-            $retired = array_values(array_filter($snapshot, fn (array $input) => $input['id'] > $after
-                && $input['run']['active_agent_id'] === null && in_array($input['run']['state'], ['completed', 'stopped', 'blocked'], true)));
-            $ids = array_slice(array_column($retired, 'id'), 0, 12);
-            $harvest[$episode->id] = [$snapshot, $ids === [] ? [] : $trade->targetedResults($episode, $ids, $deadline)];
-            $progress[$episode->id] = ['snapshot' => $version, 'after_id' => $ids === [] ? $after : max($ids)];
-            $complete = $complete && count($retired) <= count($ids);
+            [$snapshot, $version, $ids, $after, $retiredCount, $results] = $trade->withResultSnapshot(function () use ($trade, $episode, $candidate, $deadline) {
+                $snapshot = $trade->resultInputs($episode);
+                $version = hash('sha256', $this->encode($snapshot));
+                $saved = $candidate['harvest_progress'][$episode->id] ?? [];
+                $after = ($saved['snapshot'] ?? null) === $version ? $saved['after_id'] : 0;
+                $retired = array_values(array_filter($snapshot, fn (array $input) => $input['id'] > $after
+                    && $input['run']['active_agent_id'] === null && in_array($input['run']['state'], ['completed', 'stopped', 'blocked'], true)));
+                $ids = array_slice(array_column($retired, 'id'), 0, 12);
+
+                return [$snapshot, $version, $ids, $ids === [] ? $after : max($ids), count($retired),
+                    $ids === [] ? [] : $trade->targetedResults($episode, $ids, $deadline)];
+            });
+            $harvest[$episode->id] = [$snapshot, $results];
+            $progress[$episode->id] = ['snapshot' => $version, 'after_id' => $after];
+            $complete = $complete && $retiredCount <= count($ids);
         }
         $this->checkTime($deadline);
 
-        return DB::transaction(function () use ($key, $candidate, $scope, $episodes, $deadline, $trade, $harvest, $progress, $complete) {
+        return DB::transaction(function () use ($key, $candidate, $scope, $episodes, $deadline, $trade, $harvest, $progress, $complete, $engineSession) {
+            $this->checkEngine($engineSession);
             [$grant, $agent, $episode, $primary] = $scope;
             $fresh = $this->authority($candidate);
             if (! $fresh || $fresh[2]?->id !== $episode?->id || $fresh[3]?->id !== $primary?->id || $fresh[3]?->paused_at
@@ -231,6 +242,7 @@ final class CampaignUncertaintyResume
                 return false;
             }
             $this->checkTime($deadline);
+            $this->checkEngine($engineSession);
             $changed = CampaignGrant::whereKey($grant->id)->where('pause_reason', 'uncertain_action')
                 ->where('paused_at', $grant->getRawOriginal('paused_at'))->whereNull('revoked_at')->whereNull('superseded_at')
                 ->where('revision_hash', $candidate['revision_hash'])
@@ -318,6 +330,15 @@ final class CampaignUncertaintyResume
     private function latestAuthority(CampaignGrant $grant): ?CampaignEvent
     {
         return CampaignEvent::where('campaign_grant_id', $grant->id)->whereIn('kind', ['pause', 'drain_pause', 'resume'])->latest('id')->first();
+    }
+
+    private function checkEngine(?string $session): void
+    {
+        try {
+            app(EngineGate::class)->check($session);
+        } catch (GameException) {
+            throw new RequestDeferred('Engine authority changed during automatic resume.', 5, 'resume_engine');
+        }
     }
 
     private function checkTime(int $deadline): void

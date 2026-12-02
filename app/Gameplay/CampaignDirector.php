@@ -2629,10 +2629,10 @@ class CampaignDirector
         if (! $pool && AutomationRun::where('active_agent_id', $agent->id)->where('reset_id', $episode->reset_id)->where(fn ($query) => $query->where('campaign_episode_id', $episode->id)->orWhereIn('ship_symbol', $fleet->symbols($episode)))->exists()) {
             return false;
         }
-        $busy = $pool ? $this->busyShips($agent, $episode) : [];
+        $busy = $pool ? $this->busyShips($agent, $episode) : app(PositionCleanup::class)->holds($agent)->pluck('ship_symbol')->all();
         $run = AutomationRun::where('campaign_episode_id', $episode->id)->where('agent_id', $agent->id)->where('state', 'preview')->whereNull('plan->mesh_work')
             ->when($settlementOnly, fn ($query) => $query->where('plan->sell_only', true))
-            ->when($pool && $busy !== [], fn ($query) => $query->whereNotIn('ship_symbol', $busy))
+            ->when($busy !== [], fn ($query) => $query->whereNotIn('ship_symbol', $busy))
             ->latest('id')->first();
         if (! $run) {
             return false;
@@ -3550,7 +3550,7 @@ class CampaignDirector
         return null;
     }
 
-    /** @return list<string> Ships with an active run or a pending/sending action. */
+    /** @return list<string> Ships occupied by a run, an action, or outstanding DRIFT cleanup. */
     private function busyShips(Agent $agent, CampaignEpisode $episode): array
     {
         $busy = AutomationRun::where('active_agent_id', $agent->id)->where('reset_id', $episode->reset_id)->pluck('ship_symbol')->all();
@@ -3561,7 +3561,7 @@ class CampaignDirector
             }
         }
 
-        return array_values(array_unique($busy));
+        return array_values(array_unique([...$busy, ...app(PositionCleanup::class)->holds($agent)->pluck('ship_symbol')]));
     }
 
     /** @param list<string> $busyShips */

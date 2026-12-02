@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Enums\ActionState;
 use App\Enums\RunState;
+use App\Gameplay\AgentRegistration;
 use App\Gameplay\AgentSynchronizer;
 use App\Gameplay\AutomationRunner;
 use App\Gameplay\AutoReconcile;
@@ -12,6 +13,8 @@ use App\Gameplay\CampaignControl;
 use App\Gameplay\CampaignHealth;
 use App\Gameplay\CreditAccounting;
 use App\Gameplay\DeploymentGate;
+use App\Gameplay\Engine\EngineHost;
+use App\Gameplay\EngineGate;
 use App\Gameplay\FleetMetrics;
 use App\Gameplay\HostLock;
 use App\Gameplay\PositionCleanup;
@@ -25,15 +28,20 @@ use App\Models\CampaignEvent;
 use App\Models\Ship;
 use App\Models\ShipAction;
 use App\Models\User;
+use App\Queue\RequireEngineWorker;
 use App\Services\SpaceTradersClient;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
+use Illuminate\Queue\WorkerOptions;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\Support\CampaignBridgeFixture;
+use Tests\Support\EngineFixture;
+use Tests\Support\FakeEngineHost;
 use Tests\Support\FakeSpaceTraders;
 use Tests\TestCase;
 
@@ -148,6 +156,201 @@ final class AutoReconcileTest extends TestCase
         $this->assertSame(['generation' => 1, 'state' => 'idle'], $this->claim());
     }
 
+    public function test_expired_worker_generation_cannot_persist_cached_reset_mismatch_after_restart(): void
+    {
+        config(['gameplay.local_engine_enabled' => true]);
+        $this->app->instance(EngineHost::class, new FakeEngineHost);
+        EngineFixture::healthy();
+        Queue::fake([ReconcileUncertainAction::class]);
+        $agent = $this->agent('2026-11-22');
+        $action = $this->action($agent, 'orbit', FakeSpaceTraders::ship());
+        $recovery = app(AutoReconcile::class);
+        $recovery->dispatch();
+        $prior = Queue::pushed(ReconcileUncertainAction::class)->sole();
+        $expired = array_replace($this->claim(), ['expires_at' => microtime(true) - 1]);
+        DB::table('game_runtime')->where('key', self::CLAIM)->update(['value' => json_encode($expired)]);
+        app(EngineGate::class)->close();
+        $engine = EngineFixture::healthy();
+        $recovery->dispatch();
+        $current = Queue::pushed(ReconcileUncertainAction::class)->last();
+        $this->assertGreaterThan($prior->generation, $current->generation);
+        $this->cacheSchedule();
+
+        $session = getenv('SPACETRADERS_ENGINE_WORKER_SESSION');
+        putenv('SPACETRADERS_ENGINE_WORKER_SESSION='.$engine->session_id);
+        try {
+            $worker = new RequireEngineWorker;
+            $worker->handle($prior, fn ($job) => $job->handle($recovery));
+            $this->assertSame([], $action->fresh()->outcome);
+            $this->assertSame($current->generation, $this->claim()['generation']);
+            $this->assertSame('queued', $this->claim()['state']);
+            $worker->handle($current, fn ($job) => $job->handle($recovery));
+        } finally {
+            putenv($session === false ? 'SPACETRADERS_ENGINE_WORKER_SESSION' : 'SPACETRADERS_ENGINE_WORKER_SESSION='.$session);
+        }
+        $this->assertSame('reset_mismatch', $action->fresh()->outcome['auto_reconcile']['status']);
+        $this->assertSame(['generation' => $current->generation, 'state' => 'idle'], $this->claim());
+        Http::assertNothingSent();
+    }
+
+    public function test_owned_database_worker_promotes_before_queued_expiry_and_owns_the_whole_bundle(): void
+    {
+        config(['gameplay.local_engine_enabled' => true]);
+        $this->app->instance(EngineHost::class, new FakeEngineHost);
+        $engine = EngineFixture::healthy();
+        $agent = $this->agent();
+        $ship = FakeSpaceTraders::ship();
+        $action = $this->action($agent, 'orbit', $ship);
+        $ship['nav']['status'] = 'IN_ORBIT';
+        $recovery = app(AutoReconcile::class);
+        $recovery->dispatch();
+        $queuedExpiry = microtime(true) + 0.2;
+        DB::table('game_runtime')->where('key', self::CLAIM)
+            ->update(['value' => json_encode(array_replace($this->claim(), ['expires_at' => $queuedExpiry]))]);
+        $promoted = null;
+        $this->fake($ship, statusCallback: function () use ($recovery, $action, $queuedExpiry, &$promoted) {
+            $promoted = $this->claim();
+            usleep(250_000);
+            $this->assertGreaterThan($queuedExpiry, microtime(true));
+            $this->assertSame('deferred', $recovery->run($action)['status']);
+            $recovery->dispatch();
+            $this->assertSame($promoted, $this->claim());
+        });
+
+        $session = getenv('SPACETRADERS_ENGINE_WORKER_SESSION');
+        putenv('SPACETRADERS_ENGINE_WORKER_SESSION='.$engine->session_id);
+        try {
+            $this->assertDatabaseCount('jobs', 1);
+            app('queue.worker')->runNextJob('database', 'spacetraders', new WorkerOptions(sleep: 0, maxTries: 1));
+        } finally {
+            putenv($session === false ? 'SPACETRADERS_ENGINE_WORKER_SESSION' : 'SPACETRADERS_ENGINE_WORKER_SESSION='.$session);
+        }
+        $this->assertSame('running', $promoted['state']);
+        $this->assertSame(ActionState::Confirmed, $action->fresh()->state);
+        $this->assertDatabaseCount('jobs', 0);
+        Http::assertSentCount(2);
+    }
+
+    public function test_exhausted_candidate_does_not_displace_the_next_due_action(): void
+    {
+        $agent = $this->agent();
+        $exhausted = $this->action($agent, 'orbit', FakeSpaceTraders::ship());
+        $exhausted->update(['outcome->auto_reconcile' => ['attempts' => 4]]);
+        $next = $this->action($agent, 'dock', FakeSpaceTraders::ship());
+        Queue::fake([ReconcileUncertainAction::class]);
+
+        app(AutoReconcile::class)->dispatch();
+
+        $this->assertSame('unavailable', $exhausted->fresh()->outcome['auto_reconcile']['status']);
+        Queue::assertPushed(ReconcileUncertainAction::class, fn ($job) => $job->actionId === $next->id);
+    }
+
+    public function test_invalid_admission_state_is_handled_per_candidate(): void
+    {
+        $agent = $this->agent();
+        $first = $this->action($agent, 'orbit', FakeSpaceTraders::ship());
+        $second = $this->action($agent, 'dock', FakeSpaceTraders::ship());
+        Queue::fake([ReconcileUncertainAction::class]);
+        $directory = config('deployment.path');
+        mkdir($directory, 0700, true);
+        $state = $directory.'/state.json';
+        file_put_contents($state, 'invalid');
+        Log::partialMock()->shouldReceive('warning')->once()
+            ->with('Automatic reconciliation could not finish.', ['action_id' => $first->id, 'exception_class' => \JsonException::class])
+            ->andReturnUsing(fn () => unlink($state));
+
+        app(AutoReconcile::class)->dispatch();
+
+        $this->assertSame([], $first->fresh()->outcome);
+        Queue::assertPushed(ReconcileUncertainAction::class, fn ($job) => $job->actionId === $second->id);
+    }
+
+    public function test_reimport_before_bundle_host_locks_supplies_the_new_credential(): void
+    {
+        $agent = $this->agent();
+        $action = $this->action($agent, 'orbit', FakeSpaceTraders::ship());
+        $locks = new class($agent) extends HostLock
+        {
+            private bool $reimported = false;
+
+            public ?Agent $replacement = null;
+
+            public ?\Throwable $failure = null;
+
+            public function __construct(private Agent $agent) {}
+
+            public function lockedAgentAndShips(int $agentId, array $shipSymbols, bool $writer, callable $work, float $seconds = 15): mixed
+            {
+                if (! $this->reimported) {
+                    $this->reimported = true;
+                    try {
+                        $this->replacement = app(AgentRegistration::class)->save(User::findOrFail($this->agent->user_id),
+                            ['symbol' => $this->agent->name, 'startingFaction' => $this->agent->faction], 'replacement-credential', $this->agent->reset_id);
+                    } catch (\Throwable $exception) {
+                        $this->failure = $exception;
+                        throw $exception;
+                    }
+                }
+
+                return parent::lockedAgentAndShips($agentId, $shipSymbols, $writer, $work, $seconds);
+            }
+        };
+        $this->app->instance(HostLock::class, $locks);
+        $ship = FakeSpaceTraders::ship();
+        $ship['nav']['status'] = 'IN_ORBIT';
+        $this->fake($ship, function (Request $request) {
+            return $request->hasHeader('Authorization', 'Bearer replacement-credential') ? null : Http::response(['error' => ['code' => 4001]], 401);
+        });
+        $result = app(AutoReconcile::class)->run($action);
+
+        $this->assertNull($locks->failure, $locks->failure?->getMessage() ?? '');
+        $this->assertSame($agent->id, $locks->replacement?->id);
+        $this->assertSame('confirmed', $result['status']);
+        $this->assertSame('replacement-credential', $agent->fresh()->credential());
+        $this->assertSame(ActionState::Confirmed, $action->fresh()->state);
+        Http::assertSentCount(2);
+    }
+
+    public function test_engine_close_between_bundle_reads_discards_partial_evidence(): void
+    {
+        config(['gameplay.local_engine_enabled' => true]);
+        $this->app->instance(EngineHost::class, new FakeEngineHost);
+        EngineFixture::healthy();
+        $agent = $this->agent();
+        $ship = FakeSpaceTraders::ship();
+        $action = $this->action($agent, 'orbit', $ship);
+        $ship['nav']['status'] = 'IN_ORBIT';
+        $this->fake($ship, statusCallback: fn () => app(EngineGate::class)->close());
+
+        $this->assertSame('deferred', app(AutoReconcile::class)->run($action)['status']);
+        Http::assertSentCount(1);
+        $this->assertSame([], $action->fresh()->outcome);
+        $this->assertDatabaseCount('ship_state_chains', 0);
+        $this->assertDatabaseCount('fleet_metrics', 0);
+    }
+
+    public function test_bundle_cannot_commit_after_the_earlier_shutdown_deadline(): void
+    {
+        $agent = $this->agent();
+        $ship = FakeSpaceTraders::ship();
+        $action = $this->action($agent, 'orbit', $ship);
+        $ship['nav']['status'] = 'IN_ORBIT';
+        $deadline = hrtime(true) + 1_850_000_000;
+        $this->fake($ship, statusCallback: function () use ($deadline) {
+            time_nanosleep(0, 500_000_000);
+            $remaining = $deadline - hrtime(true);
+            if ($remaining > 0) {
+                time_nanosleep(intdiv($remaining, 1_000_000_000), $remaining % 1_000_000_000);
+            }
+        });
+
+        $this->assertSame('deferred', app(AutoReconcile::class)->run($action, shutdownDeadline: $deadline)['status']);
+        Http::assertSentCount(1);
+        $this->assertSame([], $action->fresh()->outcome);
+        $this->assertDatabaseCount('ship_state_chains', 0);
+        $this->assertDatabaseCount('fleet_metrics', 0);
+    }
+
     public function test_cooldown_started_after_reset_defers_before_the_first_authenticated_read(): void
     {
         $agent = $this->agent();
@@ -157,6 +360,26 @@ final class AutoReconcileTest extends TestCase
         Http::assertSentCount(1);
         $this->assertSame(0, $action->fresh()->outcome['auto_reconcile']['attempts']);
         $this->assertArrayNotHasKey('evidence', $action->fresh()->outcome['auto_reconcile']);
+    }
+
+    public function test_transport_cooldown_between_authenticated_gets_discards_partial_credit_evidence(): void
+    {
+        $agent = $this->agent();
+        $ship = FakeSpaceTraders::ship();
+        $action = $this->action($agent, 'buy', $ship);
+        $action->update(['arguments' => ['symbol' => 'IRON_ORE', 'units' => 1]]);
+        $this->fake($ship, function () {
+            app(RequestBudget::class)->observeTransportFailure();
+
+            return null;
+        });
+
+        $this->assertSame('deferred', app(AutoReconcile::class)->run($action)['status']);
+        Http::assertSentCount(2);
+        $outcome = $action->fresh()->outcome['auto_reconcile'];
+        $this->assertSame(0, $outcome['attempts']);
+        $this->assertArrayNotHasKey('evidence', $outcome);
+        $this->assertDatabaseCount('ship_state_chains', 0);
     }
 
     public static function rejectedCredentials(): array

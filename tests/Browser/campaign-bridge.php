@@ -1,6 +1,10 @@
 <?php
 
+use App\Gameplay\CampaignControl;
 use App\Gameplay\RequestBudget;
+use App\Models\Agent;
+use App\Models\CampaignGrant;
+use App\Models\ShipAction;
 use App\Models\User;
 use Illuminate\Contracts\Console\Kernel as ConsoleKernel;
 use Illuminate\Contracts\Http\Kernel;
@@ -8,6 +12,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Str;
 use Tests\Support\CampaignBridgeFixture;
 use Tests\Support\FakeSpaceTraders;
 
@@ -25,7 +30,8 @@ if (PHP_SAPI === 'cli-server' && is_file(__DIR__.'/../../public'.parse_url($_SER
 }
 
 require __DIR__.'/../../vendor/autoload.php';
-if (PHP_SAPI === 'cli') {
+$seedRecovery = PHP_SAPI === 'cli' && ($argv[1] ?? null) === 'seed-recovery';
+if (PHP_SAPI === 'cli' && ! $seedRecovery) {
     $world = FakeSpaceTraders::world();
     $world['reset'] = (new DateTimeImmutable('now', new DateTimeZone('UTC')))->modify('-2 days')->format('Y-m-d');
     $world['next_reset'] = (new DateTimeImmutable('+126 hours', new DateTimeZone('UTC')))->format(DATE_ATOM);
@@ -35,6 +41,21 @@ $app = require __DIR__.'/../../bootstrap/app.php';
 $app->make(ConsoleKernel::class)->bootstrap();
 Http::preventStrayRequests();
 Http::fake(fn () => throw new RuntimeException('Bridge browser verification denies outbound HTTP.'));
+
+if ($seedRecovery) {
+    $grant = CampaignGrant::where('agent_symbol', 'GIANTSOUP')->where('slot', 1)->sole();
+    $control = app(CampaignControl::class);
+    $episode = $control->currentEpisode($grant);
+    $agent = Agent::findOrFail($episode->agent_id);
+    foreach (['flight_mode' => ['position_cleanup_pending' => true], 'orbit' => []] as $command => $outcome) {
+        ShipAction::create(['agent_id' => $agent->id, 'reset_id' => $agent->reset_id, 'ship_symbol' => 'GIANTSOUP-8',
+            'origin' => 'automation', 'key' => (string) Str::uuid(), 'command' => $command, 'arguments' => [], 'outcome' => $outcome,
+            'state' => $command === 'orbit' ? 'uncertain' : 'confirmed', 'sent_at' => now(), 'expires_at' => now()->addMinute()]);
+    }
+    $control->event($grant, $episode, 'resume', ['auto' => true, 'reset_id' => $agent->reset_id]);
+
+    exit;
+}
 
 if (PHP_SAPI === 'cli') {
     Artisan::call('migrate', ['--force' => true]);

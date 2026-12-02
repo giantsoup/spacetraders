@@ -76,8 +76,7 @@ class CampaignTrade
             $fuel = $this->loadFuel($parts);
             $cashNet = $parts->sum(fn ($part) => $part->totals['sale_proceeds'] ?? 0) - $fuel['cost'] - $cost;
             $unrefilled = max(0, $fuel['travel'] - $fuel['units']);
-            $fuelPrice = GameObservation::where('agent_id', $episode->agent_id)->where('reset_id', $episode->reset_id)->where('kind', 'market')
-                ->whereIn('symbol', [$run->plan['site'], $run->plan['market']])->orderByDesc('observed_at')->orderByDesc('id')->get()->unique('symbol')
+            $fuelPrice = $this->resultMarkets($episode, [$run->plan['site'], $run->plan['market']])
                 ->flatMap(fn ($row) => $row->data['tradeGoods'] ?? [])->where('symbol', 'FUEL')->max('purchasePrice');
             $fuelAllowance = $unrefilled > 0 ? ($fuelPrice ? TradeFuelCost::consumption($unrefilled, $fuelPrice) : ($run->plan['route']['fuel_ceiling'] ?? 0)) : 0;
             $net = $cashNet - $fuelAllowance;
@@ -274,25 +273,51 @@ class CampaignTrade
 
     public function recordResults(CampaignEpisode $episode): void
     {
-        // The per-episode host lock serializes recorders. Derive results before taking the SQLite
-        // writer lock so the scan never starves the engine heartbeat; keys are rechecked inside.
         app(HostLock::class)->retry('campaign-results-'.$episode->id, function () use ($episode) {
-            $canaries = $this->retiredCanaries($episode);
-            $inputs = $this->resultInputs($episode);
-            $results = $this->results($episode);
-            DB::transaction(function () use ($episode, $results, $canaries, $inputs) {
-                $before = $this->resultInputsByOwner($inputs);
-                $current = $this->resultInputsByOwner($this->resultInputs($episode));
-                $stableResults = array_values(array_filter($results, fn (array $result) => ($before[$result['run_id']] ?? []) === ($current[$result['run_id']] ?? [])));
-                $this->saveResults($episode, $stableResults);
+            $snapshot = $this->withResultSnapshot(function () use ($episode) {
+                $fresh = $episode->fresh();
+                if (! $fresh) {
+                    return null;
+                }
+
+                return [$fresh, $fresh->grant()->getRawOriginal(), $this->retiredCanaries($fresh),
+                    $this->resultInputsByOwner($this->resultInputs($fresh)), $this->results($fresh)];
+            });
+            if ($snapshot === null) {
+                return;
+            }
+            [$episode, $grant, $canaries, $before, $results] = $snapshot;
+            DB::transaction(function () use ($episode, $grant, $results, $canaries, $before) {
+                $fresh = $episode->fresh();
+                if ($fresh?->getRawOriginal() !== $episode->getRawOriginal() || CampaignGrant::find($fresh->campaign_grant_id)?->getRawOriginal() !== $grant) {
+                    return;
+                }
+                $current = $this->resultInputsByOwner($this->resultInputs($fresh));
+                $stable = fn (int $id) => isset($before[$id][$id]) && $before[$id] === ($current[$id] ?? []);
+                $stableResults = array_values(array_filter($results, fn (array $result) => isset($result['run_id']) && $stable($result['run_id'])));
+                $this->saveResults($fresh, $stableResults);
                 foreach ($canaries as $run) {
-                    if (($before[$run->id][$run->id]['run'] ?? null) === $run->getRawOriginal()
-                        && $before[$run->id] === ($current[$run->id] ?? [])) {
-                        $this->settleCanary($episode, $run, array_values(array_filter($stableResults, fn (array $result) => $result['run_id'] === $run->id)));
+                    if ($stable($run->id) && $before[$run->id][$run->id]['run'] === $run->getRawOriginal()) {
+                        $this->settleCanary($fresh, $run, array_values(array_filter($stableResults, fn (array $result) => $result['run_id'] === $run->id)));
                     }
                 }
-            });
+            }, 1);
         });
+    }
+
+    public function withResultSnapshot(callable $read): mixed
+    {
+        if (DB::transactionLevel() > 0) {
+            return $read();
+        }
+        // PDO opens a deferred read transaction. The app's SQLite writer uses BEGIN IMMEDIATE.
+        $pdo = DB::connection()->getReadPdo();
+        $pdo->beginTransaction();
+        try {
+            return $read();
+        } finally {
+            $pdo->rollBack();
+        }
     }
 
     public function saveResults(CampaignEpisode $episode, array $results): void
@@ -318,10 +343,31 @@ class CampaignTrade
 
     public function resultInputs(CampaignEpisode $episode): array
     {
-        return AutomationRun::where('campaign_episode_id', $episode->id)->whereIn('strategy', ['trade', 'sell_aboard'])
-            ->whereNotNull('started_at')->orderBy('id')->get()->map(fn (AutomationRun $run) => [
-                'id' => $run->id, 'recovery_of' => $run->plan['recovery_of'] ?? null, 'run' => $run->getRawOriginal(),
-            ])->all();
+        $query = AutomationRun::where('campaign_episode_id', $episode->id)->whereIn('strategy', ['trade', 'sell_aboard'])->whereNotNull('started_at');
+        $runs = (clone $query)->orderBy('id')->get();
+        $markets = $this->resultMarkets($episode, $runs->filter(fn (AutomationRun $run) => ! isset($run->plan['legs']))
+            ->flatMap(fn (AutomationRun $run) => [$run->plan['site'] ?? null, $run->plan['market'] ?? null])->filter()->unique()->all());
+        $actions = ShipAction::whereIn('automation_run_id', $query->select('id'))
+            ->where(fn ($query) => $query->where(fn ($query) => $query->where('state', 'confirmed')->whereIn('command', ['sell', 'navigate', 'refuel']))
+                ->orWhere('review_required', true)->orWhereIn('state', ['pending', 'sending', 'uncertain']))
+            ->orderBy('id')->get()->groupBy('automation_run_id');
+
+        return $runs->map(fn (AutomationRun $run) => [
+            'id' => $run->id, 'recovery_of' => $run->plan['recovery_of'] ?? null, 'run' => $run->getRawOriginal(),
+            'actions' => $actions->get($run->id, collect())->map(fn (ShipAction $action) => $action->getRawOriginal())->all(),
+            'markets' => isset($run->plan['legs']) ? [] : $markets->only([$run->plan['site'] ?? '', $run->plan['market'] ?? ''])
+                ->map(fn (GameObservation $market) => $market->getRawOriginal())->all(),
+        ])->all();
+    }
+
+    private function resultMarkets(CampaignEpisode $episode, array $symbols): Collection
+    {
+        $ranked = GameObservation::where('agent_id', $episode->agent_id)->where('reset_id', $episode->reset_id)->where('kind', 'market')
+            ->whereIn('symbol', $symbols)->select('*')
+            ->selectRaw('ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY observed_at DESC, id DESC) AS result_market_rank');
+
+        return GameObservation::query()->fromSub($ranked, 'game_observations')
+            ->where('result_market_rank', 1)->orderBy('symbol')->get()->toBase()->keyBy('symbol');
     }
 
     private function resultInputsByOwner(array $rows): array

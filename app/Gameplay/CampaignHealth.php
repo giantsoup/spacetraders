@@ -31,7 +31,7 @@ class CampaignHealth
         if ($selected) {
             $agent = Agent::where('user_id', $selected->user_id)->where('name', $selected->agent_symbol)->unarchived()->latest('id')->first();
 
-            return $this->grantProblems($selected) + ($agent ? $this->uncertaintyProblems($agent) : []);
+            return $this->grantProblems($selected) + ($agent ? $this->uncertaintyProblems($agent) + $this->positionProblems($agent) : []);
         }
         $grants = CampaignGrant::allPrimaries()->get();
         $problems = [];
@@ -41,7 +41,16 @@ class CampaignHealth
             }
         }
 
-        return $problems + $this->uncertaintyProblems();
+        return $problems + $this->uncertaintyProblems() + $this->positionProblems();
+    }
+
+    private function positionProblems(?Agent $agent = null): array
+    {
+        $cleanup = app(PositionCleanup::class);
+
+        return $cleanup->holds($agent)->orderBy('id')->get()->mapWithKeys(fn (ShipAction $hold) => [
+            "position_cleanup:{$hold->agent_id}:{$hold->reset_id}:{$hold->ship_symbol}:{$hold->id}" => $cleanup->message($hold).' '.route('agents.show', ['agent' => $hold->agent_id]).'#activity',
+        ])->all();
     }
 
     private function uncertaintyProblems(?Agent $agent = null): array

@@ -57,6 +57,7 @@ final class TransportDiagnostics
             $proofEnabled = $this->method !== 'GET' && config('gameplay.transport_presend')
                 && defined('CURLOPT_PREREQFUNCTION') && defined('CURL_PREREQFUNC_OK') && extension_loaded('curl');
             $verify = $options['verify'] ?? null;
+            // A string verify option is trusted only when it exactly matches curl.cainfo.
             $trustedCa = $verify === true || (is_string($verify) && $verify === ini_get('curl.cainfo') && is_file($verify));
             $knownRoute = $this->matches($request) && $request->getUri()->getScheme() === 'https'
                 && $request->getProtocolVersion() === '1.1' && $trustedCa

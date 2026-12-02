@@ -17,10 +17,24 @@ final class PositionCleanup
                 ->orWhere('outcome->position_review_pending', true));
     }
 
+    public function holds(?Agent $agent = null): Builder
+    {
+        $query = $agent ? $this->blockers($agent) : ShipAction::whereExists(
+            Agent::unarchived()->selectRaw('1')->whereColumn('agents.id', 'ship_actions.agent_id')
+                ->whereColumn('agents.reset_id', 'ship_actions.reset_id')->toBase(),
+        );
+
+        return $query->where('outcome->position_cleanup_pending', true);
+    }
+
+    public function message(ShipAction $hold): string
+    {
+        return "Ship {$hold->ship_symbol} is held in DRIFT. Approve CRUISE restoration on the flight deck (action #{$hold->id}).";
+    }
+
     public function check(Agent $agent, array $ships, ?AutomationRun $run = null, bool $restore = false): array
     {
-        $holds = $this->blockers($agent)->whereIn('ship_symbol', $ships)
-            ->where('outcome->position_cleanup_pending', true)->get();
+        $holds = $this->holds($agent)->whereIn('ship_symbol', $ships)->get();
         if ($holds->isEmpty()) {
             return [];
         }

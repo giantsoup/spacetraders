@@ -8,6 +8,7 @@ use App\Models\Agent;
 use App\Models\ShipAction;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
@@ -54,14 +55,18 @@ final class AutoReconcile
         ];
     }
 
-    public function dispatch(): void
+    public function dispatch(?int $shutdownDeadline = null): void
     {
         if (! config('gameplay.auto_reconcile')) {
             return;
         }
-        $deadline = hrtime(true) + 2_000_000_000;
+        $deadline = min(hrtime(true) + 2_000_000_000, $shutdownDeadline ?? PHP_INT_MAX);
         try {
             $this->failFast(function () use ($deadline) {
+                $deadline = min($deadline, $this->engine->shutdownDeadline() ?? PHP_INT_MAX);
+                if (hrtime(true) >= $deadline) {
+                    return;
+                }
                 $session = $this->engine->session();
                 // Normal dispatch already ran. The action queue and resume queue can defer independently.
                 try {
@@ -76,8 +81,13 @@ final class AutoReconcile
                     }
                 }
             });
-        } catch (GameException|QueryException) {
-            // The optional recovery slice may be retried on the next dispatch.
+        } catch (GameException|QueryException $exception) {
+            try {
+                if (Cache::add('auto_reconcile:dispatch_warning', true, 60)) {
+                    $this->logFailure(null, $exception);
+                }
+            } catch (\Throwable) {
+            }
         } catch (\Throwable $exception) {
             $this->logFailure(null, $exception);
         }
@@ -99,29 +109,29 @@ final class AutoReconcile
             if (hrtime(true) >= $deadline) {
                 break;
             }
-            $this->runtimeWrite(self::CURSOR, ['id' => $action->id, 'due_at' => $action->recovery_due_at]);
             try {
+                $this->runtimeWrite(self::CURSOR, ['id' => $action->id, 'due_at' => $action->recovery_due_at]);
                 $agent = Agent::findOrFail($action->agent_id);
                 $report = $this->inspect($action, $agent);
                 if (in_array($report['status'], ['reset_mismatch', 'authority_blocked'], true)) {
-                    $this->recordLocalDisposition($action, $report);
+                    $this->recordUnclaimedDisposition($action, $report, $deadline);
 
                     continue;
                 }
                 if ($this->exhausted($action)) {
-                    $this->recordLocalDisposition($action, ['status' => 'unavailable']);
+                    $this->recordUnclaimedDisposition($action, ['status' => 'unavailable'], $deadline);
 
                     continue;
                 }
-                $queued = DB::transaction(function () use ($action, $session) {
-                    if ($this->inUse($this->claim()) || ! $this->executor->unchangedUncertainty($action)->exists()) {
+                $queued = $this->guarded(function () use ($action, $session, $deadline) {
+                    if (hrtime(true) >= $deadline || $this->engine->session() !== $session || $this->inUse($this->claim()) || ! $this->executor->unchangedUncertainty($action)->exists()) {
                         return false;
                     }
                     $claim = $this->newClaim($action->refresh(), $session, 'queued');
                     ReconcileUncertainAction::dispatch($action->id, $claim['generation'])->afterCommit();
 
                     return true;
-                }, 1);
+                });
                 if ($queued) {
                     return;
                 }
@@ -131,54 +141,41 @@ final class AutoReconcile
         }
     }
 
-    public function run(ShipAction $action, ?int $queuedGeneration = null): array
+    public function run(ShipAction $action, ?int $queuedGeneration = null, ?int $shutdownDeadline = null): array
     {
         $agent = Agent::findOrFail($action->agent_id);
         $report = $this->inspect($action, $agent);
-        if (! in_array($report['status'], ['reset_unconfirmed', 'fresh_evidence_required'], true)) {
-            if ($report['status'] === 'reset_mismatch' && ($report['stored_recovery']['status'] ?? null) !== 'reset_mismatch'
-                && config('gameplay.auto_reconcile')) {
-                try {
-                    $this->guarded(fn () => $this->recordLocalDisposition($action, $report));
-                } catch (LockContention|RequestDeferred|QueryException) {
-                    $report['status'] = 'deferred';
-                } catch (\Throwable $exception) {
-                    $this->logFailure($action->id, $exception);
-                    $report['status'] = 'error';
-                }
-            }
-
+        $cachedMismatch = $report['status'] === 'reset_mismatch'
+            && ($report['stored_recovery']['status'] ?? null) !== 'reset_mismatch' && config('gameplay.auto_reconcile');
+        if (! $cachedMismatch && ! in_array($report['status'], ['reset_unconfirmed', 'fresh_evidence_required'], true)) {
             return $report;
         }
-        if ($this->exhausted($action)) {
+        if (! $cachedMismatch && $this->exhausted($action)) {
             return array_replace($report, ['status' => 'unavailable']);
         }
+        $started = hrtime(true);
+        $deadline = min($started + 8_000_000_000, $shutdownDeadline ?? PHP_INT_MAX);
         try {
-            $claim = $this->guarded(fn () => $this->start($action, $queuedGeneration));
+            $engineDeadline = $this->failFast(fn () => $this->engine->shutdownDeadline());
+            $deadline = min($deadline, $engineDeadline ?? PHP_INT_MAX);
+            $claim = $this->guarded(fn () => $this->start($action, $queuedGeneration, $deadline));
             if (! $claim) {
                 return array_replace($report, ['status' => 'deferred']);
             }
-            $started = hrtime(true);
-            $deadline = $started + (int) max(0, ($claim['deadline'] - microtime(true)) * 1e9);
-            $work = fn () => $this->withBundleLocks($agent, $action, $claim, $deadline, $started);
-            $result = $this->failFast($work);
+            $result = $this->failFast(fn () => $this->withBundleLocks($agent, $action, $claim, $deadline, $started));
 
             return array_replace($report, $result);
         } catch (\Throwable $exception) {
-            return array_replace($report, $this->handleBundleFailure($action, $claim ?? null, $exception, $started ?? hrtime(true)));
+            // Lock acquisition failed before the bundle owned every required host lock.
+            return array_replace($report, $this->bundleFailure($action, $exception));
         }
     }
 
-    private function handleBundleFailure(ShipAction $action, ?array $claim, \Throwable $exception, int $started): array
+    private function bundleFailure(ShipAction $action, \Throwable $exception): array
     {
-        $lockDeferral = $exception instanceof LockContention || $this->sqliteBusy($exception);
-        $deferral = $lockDeferral || $exception instanceof RequestDeferred;
+        $deferral = $exception instanceof LockContention || $exception instanceof RequestDeferred || $this->sqliteBusy($exception);
         if (! $deferral) {
             $this->logFailure($action->id, $exception);
-        }
-        if ($claim !== null) {
-            $retry = $exception instanceof GameException ? max(2, $exception->retryAfter) : 5;
-            $this->defer($action, $claim, $retry, $deferral, $lockDeferral, $started);
         }
 
         return ['status' => $deferral ? 'deferred' : 'error'];
@@ -192,27 +189,35 @@ final class AutoReconcile
             || ! in_array($action->command, CampaignSafety::SHIP_COMMANDS, true);
         $lease = $this->executor->settlementLease($agent, $action);
         $collect = function () use ($agent, $action, $claim, $lease, $deadline, $started, $writer) {
-            $agent->refresh();
-            $this->checkTime($claim, $deadline);
-            if (! $this->executor->unchangedUncertainty($action)->exists()
-                || ($lease && $this->executor->settlementLease($agent, $action) != $lease)
-                || (! $writer && ! app(CampaignSafety::class)->perShipLocksEnabled($agent))) {
-                throw new RequestDeferred('Recovery evidence authority changed.', 5, 'recovery_state');
-            }
-            if (! $this->eligibleAgent($agent, $action)) {
-                return $this->guarded(function () use ($action, $agent, $claim) {
-                    $this->assertRunning($claim);
-                    $this->recordLocalDisposition($action, $this->inspect($action, $agent));
-                    $this->release($claim);
-
-                    return ['status' => 'authority_blocked'];
-                });
-            }
-
             try {
+                $agent->refresh();
+                $this->checkTime($claim, $deadline);
+                if (! $this->executor->unchangedUncertainty($action)->exists()
+                    || ($lease && $this->executor->settlementLease($agent, $action) != $lease)
+                    || (! $writer && ! app(CampaignSafety::class)->perShipLocksEnabled($agent))) {
+                    throw new RequestDeferred('Recovery evidence authority changed.', 5, 'recovery_state');
+                }
+                $report = $this->inspect($action, $agent);
+                if (in_array($report['status'], ['reset_mismatch', 'authority_blocked'], true)) {
+                    return $this->guarded(function () use ($action, $report, $claim, $deadline) {
+                        $this->assertRunning($claim);
+                        $this->checkTime($claim, $deadline);
+                        $this->recordLocalDisposition($action, $report);
+                        $this->checkTime($claim, $deadline);
+                        $this->release($claim);
+
+                        return ['status' => $report['status']];
+                    });
+                }
+
                 return $this->collectAndFinalize($agent, $action, $lease, $claim, $deadline, $started);
             } catch (\Throwable $exception) {
-                return $this->handleBundleFailure($action, $claim, $exception, $started);
+                $result = $this->bundleFailure($action, $exception);
+                $retry = $exception instanceof GameException ? max(2, $exception->retryAfter) : 5;
+                $this->defer($action, $claim, $retry, $result['status'] === 'deferred',
+                    $exception instanceof LockContention || $this->sqliteBusy($exception), $started, $deadline);
+
+                return $result;
             }
         };
 
@@ -299,7 +304,7 @@ final class AutoReconcile
                 ];
                 if ($source !== null) {
                     $result['confirmed_at'] = now()->utc()->toIso8601String();
-                    $action->update(['outcome->auto_reconcile' => $result]);
+                    $action->refresh()->update(['outcome->auto_reconcile' => $result]);
                     app(CampaignControl::class)->rememberUncertaintyResolution($action);
                 } elseif ($this->executor->unchangedUncertainty($action)->update(['outcome' => $this->withDisposition($action, $result)]) !== 1) {
                     throw new RequestDeferred('Recovery action changed before evidence commit.', 5, 'recovery_state');
@@ -380,29 +385,32 @@ final class AutoReconcile
         return in_array($claim['state'] ?? null, ['queued', 'running'], true) && ($claim['expires_at'] ?? 0) > microtime(true);
     }
 
-    private function start(ShipAction $action, ?int $queuedGeneration): ?array
+    private function start(ShipAction $action, ?int $queuedGeneration, int $deadline): ?array
     {
         $claim = $this->claim();
         $session = $this->engine->session();
-        if (! $this->executor->unchangedUncertainty($action)->exists()) {
+        $now = microtime(true);
+        $remaining = ($deadline - hrtime(true)) / 1e9;
+        if ($remaining <= 0 || ! $this->executor->unchangedUncertainty($action)->exists()) {
             return null;
         }
         if ($queuedGeneration === null) {
-            return $this->inUse($claim) ? null : $this->newClaim($action, $session, 'running');
+            return $this->inUse($claim) ? null : $this->newClaim($action, $session, 'running', $now + $remaining);
         }
         if (! $this->inUse($claim) || $claim['state'] !== 'queued' || $claim['generation'] !== $queuedGeneration
             || $claim['action_id'] !== $action->id || $claim['session'] !== $session || $claim['version'] !== $this->version($action)) {
             return null;
         }
         $claim['state'] = 'running';
-        $claim['deadline'] = microtime(true) + 8;
+        $claim['started_at'] = $now;
+        $claim['deadline'] = $now + $remaining;
         $claim['expires_at'] = $claim['deadline'] + 2;
         $this->runtimeWrite(self::CLAIM, $claim);
 
         return $claim;
     }
 
-    private function newClaim(ShipAction $action, ?string $session, string $state): array
+    private function newClaim(ShipAction $action, ?string $session, string $state, ?float $deadline = null): array
     {
         $now = microtime(true);
         $claim = [
@@ -413,8 +421,9 @@ final class AutoReconcile
             'session' => $session,
             'state' => $state,
             'queued_at' => $now,
-            'deadline' => $state === 'running' ? $now + 8 : null,
-            'expires_at' => $now + ($state === 'running' ? 10 : 30),
+            'started_at' => $deadline === null ? null : $now,
+            'deadline' => $deadline,
+            'expires_at' => $deadline === null ? $now + 30 : $deadline + 2,
         ];
         $this->runtimeWrite(self::CLAIM, $claim);
 
@@ -424,8 +433,7 @@ final class AutoReconcile
     private function assertRunning(array $claim): void
     {
         $current = $this->claim();
-        if ($current !== $claim || ! $this->inUse($current) || $current['state'] !== 'running'
-            || $current['session'] !== $this->engine->session()) {
+        if ($current !== $claim || ! $this->inUse($current) || $current['state'] !== 'running') {
             throw new RequestDeferred('Recovery claim expired or changed.', 5, 'recovery_claim');
         }
     }
@@ -440,21 +448,32 @@ final class AutoReconcile
         return hash('sha256', json_encode($action->getRawOriginal(), JSON_THROW_ON_ERROR));
     }
 
-    private function defer(ShipAction $action, array $claim, int $retry, bool $deferral, bool $lockDeferral, int $started): void
+    private function defer(ShipAction $action, array $claim, int $retry, bool $deferral, bool $lockDeferral, int $started, int $deadline): void
     {
         try {
-            $this->guarded(function () use ($action, $claim, $retry, $deferral, $lockDeferral, $started) {
+            $this->guarded(function () use ($action, $claim, $retry, $deferral, $lockDeferral, $started, $deadline) {
                 $this->assertRunning($claim);
+                $this->checkTime($claim, $deadline);
                 $result = $this->disposition($action, $deferral ? 'deferred' : 'retry', 0, $retry);
                 if ($this->executor->unchangedUncertainty($action)->update(['outcome' => $this->withDisposition($action, $result)])) {
                     $this->recordMetrics(new BundleMetrics, $claim, $started, $result['status'], $lockDeferral);
                 }
+                $this->checkTime($claim, $deadline);
                 $this->assertRunning($claim);
                 $this->release($claim);
             });
         } catch (\Throwable) {
             // The generation becomes reclaimable at expiry.
         }
+    }
+
+    private function recordUnclaimedDisposition(ShipAction $action, array $report, int $deadline): void
+    {
+        $this->guarded(function () use ($action, $report, $deadline) {
+            if (hrtime(true) < $deadline && ! $this->inUse($this->claim())) {
+                $this->recordLocalDisposition($action, $report);
+            }
+        });
     }
 
     private function recordLocalDisposition(ShipAction $action, array $report): void
@@ -521,10 +540,16 @@ final class AutoReconcile
 
     private function checkTime(array $claim, int $deadline): void
     {
+        $deadline = min($deadline, $this->engine->shutdownDeadline() ?? PHP_INT_MAX);
         if (hrtime(true) >= $deadline || microtime(true) >= $claim['deadline']) {
             throw new RequestDeferred('Recovery evidence deadline reached.', 5, 'transport_deadline');
         }
-        if ($this->engine->session() !== $claim['session']) {
+        try {
+            $session = $this->engine->session();
+        } catch (GameException) {
+            throw new RequestDeferred('Engine authority closed during reconciliation.', 5, 'recovery_claim');
+        }
+        if ($session !== $claim['session']) {
             throw new RequestDeferred('The engine session changed.', 5, 'recovery_claim');
         }
     }
@@ -566,7 +591,7 @@ final class AutoReconcile
         $duration = (hrtime(true) - $started) / 1e9;
         $buffer->events[] = ['kind' => 'reconcile_bundle', 'ship' => null, 'agent_symbol' => null, 'scope' => 'host',
             'value' => $duration, 'created_at' => now()->toDateTimeString(), 'data' => json_encode([
-                'queue_wait' => max(0, $claim['deadline'] - 8 - $claim['queued_at']),
+                'queue_wait' => max(0, $claim['started_at'] - $claim['queued_at']),
                 'duration' => $duration,
                 'lock_deferrals' => (int) $lockDeferral,
                 'status' => $status,

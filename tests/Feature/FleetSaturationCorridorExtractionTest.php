@@ -47,10 +47,12 @@ use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Symfony\Component\Yaml\Yaml;
 use Tests\Support\FakeSpaceTraders;
+use Tests\Support\RefusedTransport;
 use Tests\Support\SaturationFixture;
 use Tests\TestCase;
 
@@ -1024,6 +1026,84 @@ class FleetSaturationCorridorExtractionTest extends TestCase
         $this->assertSame('expired', $this->lease($intent)->state);
     }
 
+    public function test_proven_unsent_transfer_releases_the_granted_lease_without_moving_cargo(): void
+    {
+        [$miner, $tender, $intent] = $this->readyTransfer();
+        RefusedTransport::install(function (Request $request) {
+            [$body, $status] = FakeSpaceTraders::respond($this->provider, $request);
+
+            return Http::response($body, $status);
+        });
+        $this->execute($intent);
+
+        $this->assertTrue($intent->outcome['confirmed_not_sent']);
+        $this->assertSame(ActionState::Rejected, $intent->state);
+        $this->assertSame('failed', $this->lease($intent)->state);
+        $this->assertFalse(app(MiningCluster::class)->hasBlockingLease($this->agent, self::MINER));
+        $this->assertSame([self::ORE => 7], $miner->fresh()->totals['unsold']);
+        $this->assertSame([], $tender->fresh()->totals['unsold']);
+        $this->assertCount(0, $this->writes('/transfer'));
+    }
+
+    public function test_retained_transfer_waits_for_lease_lock_and_rolls_back_settlement_at_the_deadline(): void
+    {
+        [$miner, $tender, $intent] = $this->readyTransfer();
+        $this->installProvider(function (Request $request): void {
+            if ($request->method() === 'GET' && str_ends_with($request->url(), '/my/ships/'.self::TENDER) && $this->writes('/transfer') !== []) {
+                throw new RequestDeferred('Receiver refresh deferred after the response.', 5, 'budget_lock');
+            }
+        });
+        $this->execute($intent);
+        $this->assertSame(ActionState::Uncertain, $intent->state);
+        $this->assertTrue($intent->outcome['response_validated']);
+        $this->installProvider();
+        $name = 'agent-'.$this->agent->id.'-ship-'.self::TENDER;
+        $leaseLock = fopen(config('gameplay.lock_path').'/'.hash('sha256', $name).'.lock', 'c');
+        $this->assertTrue(flock($leaseLock, LOCK_EX | LOCK_NB));
+        $calls = count($this->provider['calls']);
+        $beforeAction = $intent->getRawOriginal();
+        $beforeLease = $this->lease($intent);
+        $expire = function (): void {
+            $claim = DB::table('game_runtime')->where('key', 'auto_reconcile:bundle_claim');
+            $row = json_decode($claim->value('value'), true, flags: JSON_THROW_ON_ERROR);
+            $claim->update(['value' => json_encode(array_replace($row, ['expires_at' => microtime(true) - 1]))]);
+        };
+        try {
+            $this->assertSame('deferred', app(AutoReconcile::class)->run($intent)['status']);
+            $this->assertCount($calls, $this->provider['calls']);
+            $this->assertSame($beforeAction, $intent->fresh()->getRawOriginal());
+            $this->assertEquals($beforeLease, $this->lease($intent));
+        } finally {
+            fclose($leaseLock);
+        }
+
+        $expire();
+        $beforeRuns = [$miner->fresh()->getRawOriginal(), $tender->fresh()->getRawOriginal()];
+        $beforeFields = DB::table('ship_state_chains')->orderBy('id')->get()->all();
+        $deadline = hrtime(true) + 1_900_000_000;
+        $reached = false;
+        Event::listen('eloquent.updated: '.ShipAction::class, function (ShipAction $updated) use ($intent, $deadline, &$reached) {
+            if ($updated->id === $intent->id && ($updated->outcome['auto_reconcile']['status'] ?? null) === 'confirmed' && ! $reached) {
+                $reached = true;
+                $remaining = $deadline - hrtime(true) + 5_000_000;
+                if ($remaining > 0) {
+                    time_nanosleep(intdiv($remaining, 1_000_000_000), $remaining % 1_000_000_000);
+                }
+            }
+        });
+        $this->assertSame('deferred', app(AutoReconcile::class)->run($intent->refresh(), shutdownDeadline: $deadline)['status']);
+        $this->assertTrue($reached);
+        $this->assertSame($beforeAction, $intent->fresh()->getRawOriginal());
+        $this->assertEquals($beforeLease, $this->lease($intent));
+        $this->assertEquals($beforeFields, DB::table('ship_state_chains')->orderBy('id')->get()->all());
+        $this->assertSame($beforeRuns, [$miner->fresh()->getRawOriginal(), $tender->fresh()->getRawOriginal()]);
+        $expire();
+        $result = app(AutoReconcile::class)->run($intent->refresh());
+        $this->assertSame('retained_validated_receipt', $result['source']);
+        $this->assertTransferConfirmedOnce($miner, $tender, $intent->refresh());
+        $this->assertCount(1, $this->writes('/transfer'));
+    }
+
     public function test_bundle_reconciles_exact_leased_transfer_only_after_obtaining_both_lease_locks(): void
     {
         [$miner, $tender, $intent] = $this->readyTransfer();
@@ -1046,8 +1126,13 @@ class FleetSaturationCorridorExtractionTest extends TestCase
             $this->assertSame('deferred', app(AutoReconcile::class)->run($intent)['status']);
             $this->assertCount($calls, $this->provider['calls']);
             $this->assertSame('uncertain', $this->lease($intent)->state);
-            $metrics = json_decode(DB::table('fleet_metrics')->where('kind', 'reconcile_bundle')->latest('id')->value('data'), true, flags: JSON_THROW_ON_ERROR);
-            $this->assertSame(1, $metrics['lock_deferrals']);
+            $this->assertDatabaseMissing('fleet_metrics', ['kind' => 'reconcile_bundle']);
+            $this->assertArrayNotHasKey('auto_reconcile', $intent->fresh()->outcome);
+            $claim = DB::table('game_runtime')->where('key', 'auto_reconcile:bundle_claim');
+            $heldClaim = json_decode($claim->value('value'), true, flags: JSON_THROW_ON_ERROR);
+            $this->assertSame('running', $heldClaim['state']);
+            $heldClaim['expires_at'] = microtime(true) - 1;
+            $claim->update(['value' => json_encode($heldClaim)]);
         } finally {
             fclose($held);
         }

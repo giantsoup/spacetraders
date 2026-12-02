@@ -23,7 +23,7 @@ const ship = bridge + '/fleet/GIANTSOUP-9';
 const screenshots = [];
 const firstActions = {};
 let serverLog = '';
-let origin, browser, directory, server;
+let origin, browser, directory, server, fixtureEnv;
 
 async function startFixture() {
     directory = await realpath(await mkdtemp(path.join(tmpdir(), 'campaign-bridge-')));
@@ -37,7 +37,7 @@ async function startFixture() {
     const { port } = socket.address();
     await new Promise(resolve => socket.close(resolve));
     origin = 'http://127.0.0.1:' + port;
-    const env = {
+    const env = fixtureEnv = {
         ...process.env,
         APP_ENV: 'local', APP_DEBUG: 'false', APP_URL: origin, APP_KEY: 'base64:' + randomBytes(32).toString('base64'),
         APP_CONFIG_CACHE: path.join(directory, 'config.php'), APP_ROUTES_CACHE: path.join(directory, 'routes.php'),
@@ -323,6 +323,32 @@ try {
         assert.match((await submitted).postDataJSON().budget_hold_id, /^[a-f0-9]{32}$/);
         await page.getByText('The budget hold cleared.', { exact: false }).waitFor();
         await dialog.waitFor({ state: 'hidden' });
+    }
+
+    if (!originOverride) {
+        execFileSync(php, [fixtureRouter, 'seed-recovery'], { cwd: root, env: fixtureEnv });
+        await bridgePage(page, bridge + '/log' + scope, 'automatic resume in Log');
+        await page.getByText('Work resumed automatically', { exact: true }).waitFor();
+        await capture(page, 'iphone-17-pro-automatic-resume');
+
+        await bridgePage(page, bridge + scope, 'DRIFT hold and fleet pause');
+        const drift = page.locator('.bridge-attention').filter({ has: page.getByRole('heading', { name: 'Restore CRUISE' }) });
+        await drift.getByText(/GIANTSOUP-8 is held in DRIFT/).waitFor();
+        await capture(page, 'iphone-17-pro-drift-hold');
+        await drift.getByRole('link', { name: 'Open flight deck' }).click();
+        await page.waitForURL(url => url.pathname.startsWith('/agents/') && url.hash === '#activity');
+        await page.getByRole('button', { name: /^Reconcile #/ }).waitFor();
+        await capture(page, 'iphone-17-pro-drift-reconciliation');
+
+        await bridgePage(page, bridge + scope, 'fleet pause review');
+        await page.getByRole('button', { name: 'Pause the whole fleet…', exact: true }).click();
+        await dialog.getByRole('heading', { name: 'Pause the whole fleet?' }).waitFor();
+        await capture(page, 'iphone-17-pro-fleet-pause-review');
+        const pausePost = page.waitForRequest(request => request.method() === 'POST' && new URL(request.url()).pathname === bridge + '/fleet/pause');
+        await dialog.getByRole('button', { name: 'Pause the whole fleet', exact: true }).click();
+        assert.equal((await pausePost).postDataJSON().agent, 'GIANTSOUP');
+        await page.getByRole('heading', { name: 'You paused the fleet', exact: true }).waitFor();
+        await capture(page, 'iphone-17-pro-fleet-paused');
     }
 
     assert.deepEqual(external, [], 'No browser requests left the fixture host');

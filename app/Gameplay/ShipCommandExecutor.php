@@ -404,6 +404,7 @@ class ShipCommandExecutor
         }
         $this->gate->check($action->engine_session_id);
         $safety = app(CampaignSafety::class);
+        // Legacy execution holds the same exclusive agent lock from reservation through this recheck.
         $this->clearForAction($agent, $action, $run);
         $safety->check($run, $agent, $action->command, $action->arguments, boundaryOnly: true);
     }
@@ -1637,6 +1638,8 @@ class ShipCommandExecutor
 
             if ($run) {
                 $run->refresh();
+                $run->update(['totals->transport_presend' => true]);
+                $run->refresh();
                 $cleanup = $run->plan_version === 8 && $run->strategy === 'position' && ($run->plan['route']['mode'] ?? null) === 'DRIFT'
                     && in_array($current->command, ['orbit', 'navigate', 'flight_mode'], true)
                     && ($current->before_state['ship']['nav']['flightMode'] ?? null) === 'DRIFT';
@@ -1654,7 +1657,6 @@ class ShipCommandExecutor
                         $run->update(['totals' => array_replace($run->totals, ['position_phase' => 'cleanup']),
                             'state' => RunState::Waiting, 'blocked_reason' => null, 'next_action_at' => now()->addSeconds($wake), 'last_dispatched_at' => null]);
                     } else {
-                        $run->update(['totals' => array_replace($run->totals, ['transport_presend' => true])]);
                         $this->block($run, $reason);
                     }
                 }
@@ -2201,11 +2203,41 @@ class ShipCommandExecutor
         foreach ($samples->ships as $sample) {
             $this->sync->saveFullShip($agent, $sample['snapshot'], 'auto_reconcile', $sample['observed_at']);
         }
-        if ($run?->fresh()->active_agent_id) {
-            app(AutomationRunner::class)->stop($run);
+        if ($run) {
+            $run->refresh();
+            if (! $this->continueRecoveredCleanup($agent, $action, $run)) {
+                app(PositionCleanup::class)->preserve($run);
+                if ($run->active_agent_id) {
+                    app(AutomationRunner::class)->stop($run);
+                }
+            }
         }
 
         return $source;
+    }
+
+    private function continueRecoveredCleanup(Agent $agent, ShipAction $action, AutomationRun $run): bool
+    {
+        if ($run->plan_version !== 8 || $run->active_agent_id !== $agent->id || $run->stop_requested_at
+            || $run->state === RunState::Stopping || ! app(AutomationRunner::class)->positionCleanupDeadline($run, $agent)) {
+            return false;
+        }
+
+        $totals = array_replace($run->totals, ['position_phase' => 'cleanup']);
+        if ($action->outcome['position_review_pending'] ?? false) {
+            $totals['position_arrival_review_action'] = $action->id;
+        }
+        $cleanup = clone $run;
+        $cleanup->totals = $totals;
+        if (! app(CampaignSafety::class)->positionModeAllowed($cleanup, $agent, 'CRUISE')) {
+            return false;
+        }
+
+        $action->update(['outcome->position_cleanup_pending' => true]);
+        $run->update(['totals' => $totals, 'state' => RunState::Running, 'blocked_reason' => null,
+            'next_action_at' => now(), 'last_dispatched_at' => null]);
+
+        return true;
     }
 
     private function receiptMatchesObservation(ShipAction $action, array $data, array $ship): bool
@@ -2677,7 +2709,7 @@ class ShipCommandExecutor
                     $run->refresh();
                     $run->update(['totals' => array_replace($run->totals, ['position_phase' => 'cleanup', 'position_arrival_review_action' => $action->id]),
                         'state' => RunState::Running, 'blocked_reason' => null]);
-                } elseif ($positionReview) {
+                } elseif ($positionReview && ! $samples) {
                     app(PositionCleanup::class)->preserve($run);
                 }
                 if ($v8 && $action->command === 'flight_mode' && $actualShip['nav']['flightMode'] === 'CRUISE'

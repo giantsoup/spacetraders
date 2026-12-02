@@ -29,13 +29,17 @@ use App\Models\LocalEngine;
 use App\Models\ShipAction;
 use App\Services\SpaceTradersClient;
 use Closure;
+use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Str;
 use Mockery;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use Symfony\Component\Yaml\Yaml;
+use Tests\Support\FakeSpaceTraders;
+use Tests\Support\RefusedTransport;
 use Tests\Support\SaturationFixture;
 use Tests\TestCase;
 
@@ -55,6 +59,53 @@ class PurchaseIntentReissueTest extends TestCase
     {
         $this->tearDownSaturation();
         parent::tearDown();
+    }
+
+    #[TestWith(['manual', 'none'])]
+    #[TestWith(['manual', 'stop'])]
+    #[TestWith(['manual', 'receipt'])]
+    #[TestWith(['v8', 'none'])]
+    #[TestWith(['v8', 'stop'])]
+    #[TestWith(['v8', 'receipt'])]
+    public function test_proven_unsent_purchase_checks_a_raced_stop_and_receipt(string $origin, string $race): void
+    {
+        if ($origin === 'manual') {
+            $this->setUpSaturation();
+            $action = $this->manualPurchase('SHIP_PROBE');
+            $run = null;
+        } else {
+            [$run, $action] = $this->fleetIntent();
+        }
+        RefusedTransport::install(function (Request $request) {
+            $world = $this->world();
+            [$body, $status] = FakeSpaceTraders::respond($world, $request);
+
+            return Http::response($body, $status);
+        }, function () use ($race, $run, $action) {
+            $this->assertSame(ActionState::Sending, $action->fresh()->state);
+            if ($race === 'stop') {
+                if ($run) {
+                    app(AutomationRunner::class)->stop($run);
+                } else {
+                    app(ShipCommandExecutor::class)->stopManual($action->fresh());
+                }
+            } elseif ($race === 'receipt') {
+                $current = $action->fresh();
+                $current->update(['outcome' => $current->outcome + ['response_validated' => null]]);
+            }
+        });
+
+        $this->job($action);
+        $action->refresh();
+
+        $this->assertSame('pre_send', $action->outcome['transport_failure']['phase']);
+        $this->assertSame($race === 'receipt' ? ActionState::Uncertain : ActionState::Rejected, $action->state);
+        $this->assertSame($race !== 'receipt', (bool) ($action->outcome['confirmed_not_sent'] ?? false));
+        $this->assertSame([], $this->world()['writes']);
+        if ($run && $race === 'stop') {
+            $this->assertSame('stopping', $run->fresh()->state->value);
+            $this->assertTrue($run->fresh()->totals['transport_presend']);
+        }
     }
 
     public static function expiryBoundaries(): array
