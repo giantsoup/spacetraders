@@ -513,20 +513,34 @@ final class AutoReconcileTest extends TestCase
         $this->assertDatabaseCount('fleet_metrics', 0);
     }
 
-    public function test_expired_evidence_bundle_records_backoff_without_consuming_a_check(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_expired_evidence_bundle_records_backoff_without_consuming_a_check(bool $confirmationStaged): void
     {
         $agent = $this->agent();
         $ship = FakeSpaceTraders::ship();
         $action = $this->action($agent, 'orbit', $ship);
         $action->update(['outcome->auto_reconcile' => ['attempts' => 1, 'next_eligible_at' => now()->timestamp]]);
         $ship['nav']['status'] = 'IN_ORBIT';
-        $this->fake($ship, function () {
+        $expire = function () {
             time_sleep_until($this->claim()['deadline'] + 0.01);
 
             return null;
-        });
+        };
+        $reached = false;
+        if ($confirmationStaged) {
+            DB::listen(function (QueryExecuted $query) use ($expire, &$reached) {
+                if (! $reached && str_starts_with($query->sql, 'update "ship_actions"')
+                    && collect($query->bindings)->contains(fn ($binding) => is_string($binding) && str_contains($binding, '"status":"confirmed"'))) {
+                    $reached = true;
+                    $expire();
+                }
+            });
+        }
+        $this->fake($ship, $confirmationStaged ? null : $expire);
 
         $this->assertSame('deferred', app(AutoReconcile::class)->run($action)['status']);
+        $this->assertSame($confirmationStaged, $reached);
         Http::assertSentCount(2);
         $action->refresh();
         $this->assertSame(ActionState::Uncertain, $action->state);

@@ -18,6 +18,7 @@ use App\Gameplay\CampaignReport;
 use App\Gameplay\CampaignSafety;
 use App\Gameplay\CampaignStatus;
 use App\Gameplay\CampaignTrade;
+use App\Gameplay\CampaignUncertaintyResume;
 use App\Gameplay\CommandRules;
 use App\Gameplay\ContractPlanner;
 use App\Gameplay\CreditAccounting;
@@ -54,6 +55,7 @@ use App\Models\ShipAction;
 use App\Models\User;
 use App\Services\SpaceTradersClient;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request;
@@ -2168,6 +2170,66 @@ class CampaignAutopilotTest extends TestCase
         $this->assertNotNull($grant->fresh()->paused_at);
         $this->assertSame($disposition, $this->resumeStatus($pause));
         $this->assertDatabaseMissing('campaign_events', ['kind' => 'resume', 'campaign_grant_id' => $grant->id]);
+    }
+
+    #[TestWith(['episode reset', false])]
+    #[TestWith(['verified schedule', true])]
+    #[TestWith(['grant expiry', false])]
+    #[TestWith(['primary expiry', true])]
+    public function test_resume_rolls_back_when_an_authority_cutoff_passes_during_finalization(string $cutoff, bool $eventStaged): void
+    {
+        $boundary = now()->addSeconds(40)->startOfSecond();
+        $revision = app(CampaignPlaybook::class)->import($this->body());
+        $primary = app(CampaignControl::class)->approve($revision, $this->user,
+            str_ends_with($cutoff, 'expiry') ? $boundary->toImmutable() : null);
+        $this->tick();
+        $grant = $cutoff === 'primary expiry' ? $this->approveUndirectedArm($primary) : $primary;
+        $episode = CampaignEpisode::where('campaign_grant_id', $primary->id)->sole();
+        $lost = $this->loseStationaryResponse($grant->arm()['ship'] ?? 'LOCAL-1');
+        app(CampaignControl::class)->pause($grant, 'uncertain_action', $grant->arm() ? null : $episode, agent: $this->agent);
+        $pause = CampaignEvent::where('campaign_grant_id', $grant->id)->where('kind', 'pause')->sole();
+        $this->assertSame('confirmed', app(AutoReconcile::class)->run($lost->fresh())['status']);
+        if ($cutoff === 'episode reset') {
+            $episode->update(['next_reset_at' => $boundary]);
+        } elseif ($cutoff === 'verified schedule') {
+            DB::table('game_runtime')->where('key', 'reset_schedule:'.hash('sha256', SpaceTradersClient::BASE_URL))
+                ->update(['value->next_reset' => $boundary->toIso8601String()]);
+        }
+
+        $reached = false;
+        $wroteResume = false;
+        DB::listen(function (QueryExecuted $query) use ($eventStaged, $boundary, &$reached, &$wroteResume) {
+            if (! in_array('resume', $query->bindings, true)) {
+                return;
+            }
+            $inserted = str_starts_with($query->sql, 'insert into "campaign_events"');
+            $wroteResume = $wroteResume || $inserted;
+            $counted = str_starts_with($query->sql, 'select count(*)') && str_contains($query->sql, '"campaign_events"');
+            if (! $reached && ($eventStaged ? $inserted : $counted)) {
+                $reached = true;
+                $this->travelTo($boundary);
+            }
+        });
+
+        app(CampaignUncertaintyResume::class)->retry(hrtime(true) + 2_000_000_000);
+
+        $this->assertTrue($reached);
+        $grant->refresh();
+        $this->assertNotNull($grant->paused_at);
+        $this->assertSame($eventStaged, $wroteResume);
+        $this->assertSame('uncertain_action', $grant->pause_reason);
+        $this->assertSame('pending', $this->resumeStatus($pause));
+        $this->assertDatabaseMissing('campaign_events', ['kind' => 'resume', 'campaign_grant_id' => $grant->id]);
+    }
+
+    public function test_retry_leaves_a_scalar_resume_candidate_untouched(): void
+    {
+        $row = ['key' => 'auto_reconcile:resume:0', 'value' => '42'];
+        DB::table('game_runtime')->insert($row);
+
+        app(CampaignUncertaintyResume::class)->retry(hrtime(true) + 2_000_000_000);
+
+        $this->assertDatabaseHas('game_runtime', $row);
     }
 
     #[TestWith(['net'])]

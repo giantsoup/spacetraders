@@ -255,6 +255,7 @@ final class CampaignUncertaintyResume
             }
             $this->checkTime($deadline);
             $this->checkEngine($engineSession);
+            $this->checkCutoffs($agent, $grant, $primary, $episodes);
             $changed = CampaignGrant::whereKey($grant->id)->where('pause_reason', 'uncertain_action')
                 ->where('paused_at', $grant->getRawOriginal('paused_at'))->whereNull('revoked_at')->whereNull('superseded_at')
                 ->where('revision_hash', $candidate['revision_hash'])
@@ -266,6 +267,7 @@ final class CampaignUncertaintyResume
                 'auto' => true, 'pause_event_id' => $candidate['pause_event_id'], 'action_id' => $candidate['action_id'], 'reset_id' => $agent->reset_id,
             ]);
             $this->save($key, array_replace($candidate, ['status' => 'consumed']));
+            $this->checkCutoffs($agent, $grant, $primary, $episodes);
             $this->checkTime($deadline);
 
             return true;
@@ -350,6 +352,20 @@ final class CampaignUncertaintyResume
             app(EngineGate::class)->check($session);
         } catch (GameException) {
             throw new RequestDeferred('Engine authority changed during automatic resume.', 5, 'resume_engine');
+        }
+    }
+
+    /** @param list<CampaignEpisode> $episodes */
+    private function checkCutoffs(Agent $agent, CampaignGrant $grant, ?CampaignGrant $primary, array $episodes): void
+    {
+        $schedule = CampaignDirector::cachedSchedule();
+        $now = now();
+        if (($schedule['reset_id'] ?? null) !== $agent->reset_id
+            || array_any($episodes, fn (CampaignEpisode $episode) => $episode->next_reset_at?->lte($now))) {
+            throw new RequestDeferred('The verified reset schedule changed or elapsed during automatic resume.', 15, 'resume_reset');
+        }
+        if ($grant->expires_at?->lte($now) || $primary?->expires_at?->lte($now)) {
+            throw new RequestDeferred('Campaign approval expired during automatic resume.', 5, 'resume_authority');
         }
     }
 

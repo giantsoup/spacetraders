@@ -292,17 +292,19 @@ final class AutoReconcile
                 $this->checkResetBoundary($samples);
 
                 $source = null;
+                $confirmation = null;
                 $status = 'evidence_ready';
                 if ($error) {
                     $status = 'retry';
                 } elseif (! $samples->hasFreshReset($action->reset_id)) {
                     $status = 'reset_mismatch';
                 } else {
+                    // Keep the claimed snapshot intact for the backoff CAS if finalization rolls back.
+                    $confirmation = clone $action;
                     try {
-                        $source = DB::transaction(fn () => $this->executor->confirmFromBundle($agent, $action, $samples, $lease), 1);
+                        $source = DB::transaction(fn () => $this->executor->confirmFromBundle($agent, $confirmation, $samples, $lease), 1);
                     } catch (GameException|\TypeError|\ValueError $exception) {
                         $samples->unavailable[] = 'proof_rejected';
-                        $action->refresh();
                     }
                     if ($source === null && $samples->unavailable !== []) {
                         $status = 'retry';
@@ -318,8 +320,8 @@ final class AutoReconcile
                 ];
                 if ($source !== null) {
                     $result['confirmed_at'] = now()->utc()->toIso8601String();
-                    $action->refresh()->update(['outcome->auto_reconcile' => $result]);
-                    app(CampaignControl::class)->rememberUncertaintyResolution($action);
+                    $confirmation->refresh()->update(['outcome->auto_reconcile' => $result]);
+                    app(CampaignControl::class)->rememberUncertaintyResolution($confirmation);
                 } elseif ($this->executor->unchangedUncertainty($action)->update(['outcome' => $this->withDisposition($action, $result)]) !== 1) {
                     throw new RequestDeferred('Recovery action changed before evidence commit.', 5, 'recovery_state');
                 }
