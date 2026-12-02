@@ -1561,16 +1561,22 @@ class FleetSaturationTransportTest extends TestCase
     #[TestWith(['active'])]
     #[TestWith(['in transit'])]
     #[TestWith(['arrival outside cleanup'])]
+    #[TestWith(['wake at cutoff', 'cleanup'])]
+    #[TestWith(['wake at cutoff', 'reset'])]
+    #[TestWith(['wake at cutoff', 'grant'])]
     #[TestWith(['expired grant'])]
     #[TestWith(['stopping'])]
     #[TestWith(['expired'])]
-    public function test_bundle_drifts_only_until_the_original_cruise_restoration_is_settled(string $runState): void
+    public function test_bundle_drifts_only_until_the_original_cruise_restoration_is_settled(string $runState, ?string $wakeCutoff = null): void
     {
         $run = $this->startDriftPosition();
         $cleanupDeadline = CarbonImmutable::parse($run->plan['route']['cleanup']['expires_at']);
-        $this->world['travel_seconds'] = $runState === 'arrival outside cleanup'
-            ? (int) $this->epoch->diffInSeconds($cleanupDeadline) + 10
-            : 90;
+        $cutoff = $this->epoch->addHour();
+        $this->world['travel_seconds'] = match ($runState) {
+            'arrival outside cleanup' => (int) $this->epoch->diffInSeconds($cleanupDeadline) + 10,
+            'wake at cutoff' => (int) $this->epoch->diffInSeconds($cutoff) - 2,
+            default => 90,
+        };
         $this->world['fuel_consumption'] = 3;
         $this->world['navigation_damage_receipt'] = 'failed refresh';
         $this->world['navigation_refresh_error'] = true;
@@ -1584,7 +1590,15 @@ class FleetSaturationTransportTest extends TestCase
         if ($runState === 'expired grant') {
             CampaignGrant::whereKey($this->episode->campaign_grant_id)->update(['expires_at' => now()->subSecond()]);
         }
-        $inTransit = in_array($runState, ['in transit', 'arrival outside cleanup'], true);
+        if ($wakeCutoff !== null) {
+            $this->assertSame($cutoff->subSecond()->toIso8601String(), $this->world['ships'][0]['nav']['route']['arrival']);
+            match ($wakeCutoff) {
+                'cleanup' => $run->update(['plan->route->cleanup->expires_at' => $cutoff->toIso8601String()]),
+                'reset' => $this->episode->update(['next_reset_at' => $cutoff]),
+                'grant' => CampaignGrant::whereKey($this->episode->campaign_grant_id)->update(['expires_at' => $cutoff]),
+            };
+        }
+        $inTransit = in_array($runState, ['in transit', 'arrival outside cleanup', 'wake at cutoff'], true);
         if (! $inTransit) {
             $this->travelTo($runState === 'expired' ? $cleanupDeadline->addSecond() : $this->epoch->addSeconds(92));
         }

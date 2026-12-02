@@ -107,15 +107,17 @@ final class CampaignUncertaintyResume
                     Log::warning('Automatic uncertainty resume could not finish.', ['pause_event' => $key, 'exception_class' => $exception::class]);
                 } catch (\Throwable) {
                 }
-                if ($candidate !== null) {
-                    $this->postponeRetry($key, $json, $candidate, $now + 30);
-                }
+                $this->postponeRetry($key, $json, $candidate, $now + 30);
             }
         }
     }
 
-    private function postponeRetry(string $key, string $json, array $candidate, int $eligibleAt): void
+    private function postponeRetry(string $key, string $json, mixed $candidate, int $eligibleAt): void
     {
+        if (! is_array($candidate)) {
+            return;
+        }
+
         try {
             DB::table('game_runtime')->where('key', $key)->where('value', $json)->update([
                 'value' => $this->encode(array_replace($candidate, ['next_eligible_at' => $eligibleAt])),

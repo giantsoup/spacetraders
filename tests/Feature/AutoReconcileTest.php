@@ -355,6 +355,51 @@ final class AutoReconcileTest extends TestCase
         Queue::assertPushed(ReconcileUncertainAction::class, fn ($job) => $job->actionId === $action->id);
     }
 
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_claimed_reset_mismatch_is_rechecked_inside_admission(bool $queued): void
+    {
+        $agent = $this->agent();
+        $action = $this->action($agent, 'orbit', FakeSpaceTraders::ship());
+        $generation = null;
+        if ($queued) {
+            Queue::fake([ReconcileUncertainAction::class]);
+            app(AutoReconcile::class)->dispatch();
+            $this->assertSame('queued', $this->claim()['state']);
+            $generation = $this->claim()['generation'];
+        }
+        DB::table('game_runtime')->insert(['key' => $this->scheduleKey(),
+            'value' => json_encode(['reset_id' => '2026-12-01', 'next_reset' => self::NEXT_RESET], JSON_THROW_ON_ERROR)]);
+        Http::fake();
+
+        $this->app->instance(DeploymentGate::class, new class($this->scheduleKey(), ['reset_id' => self::RESET, 'next_reset' => self::NEXT_RESET]) extends DeploymentGate
+        {
+            private int $admissions = 0;
+
+            public function __construct(private readonly string $scheduleKey, private readonly array $schedule) {}
+
+            public function admitRecovery(callable $work): mixed
+            {
+                if (++$this->admissions === 2) {
+                    DB::table('game_runtime')->where('key', $this->scheduleKey)->update([
+                        'value' => json_encode($this->schedule, JSON_THROW_ON_ERROR),
+                    ]);
+                }
+
+                return parent::admitRecovery($work);
+            }
+        });
+        $recovery = app(AutoReconcile::class);
+
+        $this->assertSame('reset_mismatch', $recovery->inspect($action, $agent)['status']);
+        $result = $recovery->run($action->fresh(), $generation);
+        $this->assertSame('deferred', $result['status']);
+        $this->assertSame(self::RESET, $result['confirmed_reset']);
+        $this->assertSame([], $action->fresh()->outcome);
+        $this->assertSame('idle', $this->claim()['state']);
+        Http::assertNothingSent();
+    }
+
     public function test_bundle_stops_authenticated_reads_when_the_verified_reset_passes_after_the_actor_get(): void
     {
         $agent = $this->agent();
@@ -466,6 +511,32 @@ final class AutoReconcileTest extends TestCase
         $this->assertSame([], $action->fresh()->outcome);
         $this->assertDatabaseCount('ship_state_chains', 0);
         $this->assertDatabaseCount('fleet_metrics', 0);
+    }
+
+    public function test_expired_evidence_bundle_records_backoff_without_consuming_a_check(): void
+    {
+        $agent = $this->agent();
+        $ship = FakeSpaceTraders::ship();
+        $action = $this->action($agent, 'orbit', $ship);
+        $action->update(['outcome->auto_reconcile' => ['attempts' => 1, 'next_eligible_at' => now()->timestamp]]);
+        $ship['nav']['status'] = 'IN_ORBIT';
+        $this->fake($ship, function () {
+            time_sleep_until($this->claim()['deadline'] + 0.01);
+
+            return null;
+        });
+
+        $this->assertSame('deferred', app(AutoReconcile::class)->run($action)['status']);
+        Http::assertSentCount(2);
+        $action->refresh();
+        $this->assertSame(ActionState::Uncertain, $action->state);
+        $outcome = $action->outcome['auto_reconcile'];
+        $this->assertSame(now()->addSeconds(10)->timestamp, $outcome['next_eligible_at']);
+        $this->assertSame(1, $outcome['attempts']);
+        $this->assertSame(0, $outcome['read_count']);
+        $this->assertArrayNotHasKey('evidence', $outcome);
+        $this->assertSame(['generation' => 1, 'state' => 'idle'], $this->claim());
+        $this->assertDatabaseCount('ship_state_chains', 0);
     }
 
     public function test_cooldown_started_after_reset_defers_before_the_first_authenticated_read(): void

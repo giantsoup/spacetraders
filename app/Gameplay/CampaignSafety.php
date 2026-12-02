@@ -516,10 +516,10 @@ class CampaignSafety
         }
 
         $deadline = $this->planTime($run->plan['route']['cleanup']['expires_at'] ?? $run->plan['cleanup']['expires_at'] ?? null);
-        $arrival = $this->planTime($ship['nav']['route']['arrival'] ?? null);
+        $wake = $this->planTime($ship['nav']['route']['arrival'] ?? null)?->addSecond()->max(now()->toImmutable()->addSecond());
 
-        return $deadline !== null && $arrival !== null && $arrival->lt($deadline) && $arrival->lt($episode->next_reset_at)
-            && ($grant->expires_at === null || $arrival->lt($grant->expires_at));
+        return $deadline !== null && $wake !== null && $wake->lt($deadline) && $wake->lt($episode->next_reset_at)
+            && ($grant->expires_at === null || $wake->lt($grant->expires_at));
     }
 
     private function positionModeEligible(AutomationRun $run, array $ship, string $mode): bool
