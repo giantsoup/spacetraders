@@ -323,10 +323,18 @@ class GateRecon
     {
         $outcome = $action->outcome ?? [];
 
-        return $action->state === ActionState::Rejected && isset($outcome['local_refusal']) && $action->api_code === null
-            && ! isset($outcome['body_sha256'], $outcome['response_received_at']) && ! array_key_exists('body_sha256', $outcome)
-            && ! array_key_exists('response_received_at', $outcome) && ! array_key_exists('response', $outcome)
-            && ($outcome['transport_reservations'] ?? 0) === ($outcome['pretransport_deferrals'] ?? 0);
+        if ($action->state !== ActionState::Rejected || $action->api_code !== null || ! isset($outcome['local_refusal'])
+            || array_intersect_key($outcome, array_flip(ShipCommandExecutor::RECEIPT_KEYS)) !== []) {
+            return false;
+        }
+        if (($outcome['local_refusal']['stage'] ?? null) === 'transport') {
+            return $action->sent_at === null && ($outcome['confirmed_not_sent'] ?? false) === true
+                && ($outcome['transport_failure']['phase'] ?? null) === 'pre_send'
+                && isset($outcome['transport_attempt'])
+                && ($outcome['transport_failure']['attempt'] ?? null) === $outcome['transport_attempt'];
+        }
+
+        return ($outcome['transport_reservations'] ?? 0) === ($outcome['pretransport_deferrals'] ?? 0);
     }
 
     public function reconcileSettlement(ReconMission $mission): void
@@ -1094,8 +1102,13 @@ class GateRecon
         $totals = $run->fresh()->totals;
         $totals['cash_contribution'] = $totals['credit_delta'];
         $totals['elapsed_seconds'] = (int) $run->started_at->diffInSeconds(now());
-        $run->update(['state' => RunState::Completed, 'active_agent_id' => null, 'totals' => $totals,
-            'blocked_reason' => 'Reconnaissance complete. No earnings were assumed.', 'next_action_at' => null]);
+        DB::transaction(function () use ($run, $totals) {
+            if ($run->fresh()->active_agent_id) {
+                app(PositionCleanup::class)->preserve($run);
+            }
+            $run->update(['state' => RunState::Completed, 'active_agent_id' => null, 'totals' => $totals,
+                'blocked_reason' => 'Reconnaissance complete. No earnings were assumed.', 'next_action_at' => null]);
+        });
         app(CycleAccounting::class)->record($run, Ship::where('agent_id', $run->agent_id)->where('symbol', $run->ship_symbol)->first()?->snapshot);
     }
 

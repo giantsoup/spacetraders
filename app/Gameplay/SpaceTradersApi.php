@@ -5,6 +5,7 @@ namespace App\Gameplay;
 use App\Models\Agent;
 use App\Models\Ship;
 use App\Services\SpaceTradersClient;
+use App\Services\TransportConnectionException;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Support\Arr;
@@ -19,11 +20,25 @@ class SpaceTradersApi
 
     public function readOnly(\Closure $guard, callable $work, string $priority = 'discovery'): mixed
     {
+        $previousGuard = $this->readGuard;
         $this->readGuard = $guard;
         try {
             return $this->client->scope($work, $priority);
         } finally {
-            $this->readGuard = null;
+            $this->readGuard = $previousGuard;
+        }
+    }
+
+    private ?BundleReadEffects $bundleEffects = null;
+
+    public function bundleReads(BundleReadEffects $effects, \Closure $guard, callable $work, float $deadline): mixed
+    {
+        $previous = $this->bundleEffects;
+        $this->bundleEffects = $effects;
+        try {
+            return $this->client->scope(fn () => $this->readOnly($guard, $work, priority: 'safety'), priority: 'safety', deadline: $deadline);
+        } finally {
+            $this->bundleEffects = $previous;
         }
     }
 
@@ -171,7 +186,12 @@ class SpaceTradersApi
         return $this->fetchResetSchedule($fresh);
     }
 
-    private function fetchResetSchedule(bool $fresh = false): array
+    public function verifyResetSchedule(): array
+    {
+        return $this->fetchResetSchedule(true, verifyOnly: true);
+    }
+
+    private function fetchResetSchedule(bool $fresh = false, bool $verifyOnly = false): array
     {
         $ttl = max(0, (int) config('gameplay.reset_cache_seconds', 60));
         if (! $fresh && $ttl > 0) {
@@ -181,11 +201,13 @@ class SpaceTradersApi
             }
         }
         $body = $fresh && RequestBudget::agentCaps() !== []
-            ? $this->client->scope(fn () => $this->call('get', '/'), priority: 'safety')
-            : $this->call('get', '/');
+            ? $this->client->scope(fn () => $this->call('get', '/', fresh: $verifyOnly), priority: 'safety')
+            : $this->call('get', '/', fresh: $verifyOnly);
         $this->validate($body, ['resetDate' => 'required|string|max:80', 'version' => 'required|string|max:80']);
         $schedule = ['reset_id' => $body['resetDate'], 'next_reset' => $body['serverResets']['next'] ?? null];
-        $this->writeResetCache($schedule);
+        if (! $verifyOnly) {
+            $this->writeResetCache($schedule);
+        }
 
         return $schedule;
     }
@@ -455,6 +477,13 @@ class SpaceTradersApi
             default => [],
         };
         $data = $this->payload($this->call(strtolower($this->commandMetadata($command, $ship, $arguments)['method']), $path, $body, $agent, receipt: $receipt, inheritedAuth: in_array($command, ['install_module', 'remove_module'], true), beforeTransport: $beforeTransport), true);
+
+        return $this->validateMutationReceipt($agent, $ship, $command, $arguments, $data,
+            fn () => $this->client->settlementReads(fn () => $this->ship($agent, $ship)['cargo']));
+    }
+
+    public function validateMutationReceipt(Agent $agent, string $ship, string $command, array $arguments, array $data, ?callable $loadCargo = null): array
+    {
         $rules = match ($command) {
             'scrap' => ['agent.credits' => 'required|integer|min:0', 'transaction.shipSymbol' => 'required|in:'.$ship, 'transaction.waypointSymbol' => 'required|string', 'transaction.timestamp' => 'required|date', 'transaction.totalPrice' => 'required|integer|min:0'],
             'jump' => ['nav' => 'required|array', 'nav.waypointSymbol' => 'required|in:'.$arguments['waypointSymbol'], 'cooldown.remainingSeconds' => 'required|integer|min:0', 'transaction.totalPrice' => 'required|integer|min:0', 'agent.credits' => 'required|integer|min:0'],
@@ -512,7 +541,7 @@ class SpaceTradersApi
             throw new GameException('Transaction ship differs from the approved actor.', uncertain: true);
         }
         if ($command === 'refuel' && ($arguments['fromCargo'] ?? false) && ! isset($data['cargo'])) {
-            $data['cargo'] = $this->ship($agent, $ship)['cargo'];
+            $data['cargo'] = $loadCargo ? $loadCargo() : throw new GameException('Cargo refuel receipt is missing inventory.', uncertain: true);
         }
 
         if (ExplorationPolicy::command($command)) {
@@ -671,7 +700,11 @@ class SpaceTradersApi
             $deadline = ($this->readGuard)();
         }
         try {
-            $response = $this->client->request($method, $path, $body, $agent?->credential(), $deadline, $agent?->account_id, $beforeTransport, $agent?->name, fresh: $fresh);
+            $credential = $agent?->credential();
+            $tokenVersion = $agent?->token_version;
+            $response = $this->client->request($method, $path, $body, $credential, $deadline, $agent?->account_id, $beforeTransport, $agent?->name, fresh: $fresh);
+        } catch (TransportConnectionException $exception) {
+            throw new TransportFailure($exception, $method !== 'get');
         } catch (ConnectionException) {
             throw new GameException('SpaceTraders connection failed.', uncertain: $method !== 'get', retryAfter: 10);
         }
@@ -681,11 +714,13 @@ class SpaceTradersApi
                 throw new GameException('Operation authorization is unresolved for this inherited-auth endpoint, HTTP 401. The saved agent credential was not reclassified.', is_int($code) && $code > 0 ? $code : null);
             }
             $resetRejection = ($response->status() === 401 && $agent) || (is_int($code) && $code === 4113);
-            if ($resetRejection) {
+            if ($resetRejection && $this->bundleEffects) {
+                $this->bundleEffects->record($tokenVersion, $credential, $response->status() === 401);
+            } elseif ($resetRejection) {
                 $this->clearResetCache();
-            }
-            if ($response->status() === 401 && $agent) {
-                $agent->update(['connection_state' => 'invalid_credential']);
+                if ($response->status() === 401 && $agent) {
+                    $agent->update(['connection_state' => 'invalid_credential']);
+                }
             }
             throw new GameException('SpaceTraders rejected the request, HTTP '.$response->status().'.', is_int($code) && $code > 0 ? $code : null,
                 ! $resetRejection && $method !== 'get' && ($response->serverError() || $response->status() === 429), max(5, (int) $response->header('Retry-After')), httpStatus: $response->status());

@@ -27,16 +27,29 @@ class CampaignTrade
 
     public function results(CampaignEpisode $episode): array
     {
+        return $this->deriveResults($episode);
+    }
+
+    public function targetedResults(CampaignEpisode $episode, array $runIds, int $deadline): array
+    {
+        return $this->deriveResults($episode, array_fill_keys($runIds, true), $deadline);
+    }
+
+    private function deriveResults(CampaignEpisode $episode, ?array $included = null, ?int $deadline = null): array
+    {
         $saved = CampaignEvent::where('campaign_episode_id', $episode->id)->whereIn('kind', ['load_result', 'recovery_result'])->orderBy('id')->pluck('data')->all();
         $known = CampaignEvent::where('campaign_episode_id', $episode->id)->whereIn('kind', ['load_result', 'recovery_result'])->select('data->run_id');
         $runs = AutomationRun::where('campaign_episode_id', $episode->id)->whereIn('strategy', ['trade', 'sell_aboard'])
             ->whereNotNull('started_at')->where(fn ($query) => $query->whereNotIn('id', $known)->orWhereNotNull('plan->legs'))
             ->where(fn ($query) => $query->whereNull('plan->recovery_of')->orWhereNotNull('plan->recovery_leg_index')->orWhereNotIn('plan->recovery_of', $known))
             ->orderBy('id')->get();
-        $results = $saved;
+        $results = $included === null ? $saved : [];
         $label = $runs->isEmpty() ? 'C0' : FleetClaims::label($episode);
         foreach ($runs as $run) {
-            if ($run->active_agent_id || ! $run->started_at || ! in_array($run->state->value, ['completed', 'stopped', 'blocked'], true)) {
+            if ($deadline !== null && hrtime(true) >= $deadline) {
+                throw new RequestDeferred('Result derivation reached its deadline.', 5, 'resume_results');
+            }
+            if (($included !== null && ! isset($included[$run->id])) || $run->active_agent_id || ! $run->started_at || ! in_array($run->state->value, ['completed', 'stopped', 'blocked'], true)) {
                 continue;
             }
             if ($run->strategy === 'trade' && isset($run->plan['legs'])) {
@@ -264,12 +277,25 @@ class CampaignTrade
         // The per-episode host lock serializes recorders. Derive results before taking the SQLite
         // writer lock so the scan never starves the engine heartbeat; keys are rechecked inside.
         app(HostLock::class)->retry('campaign-results-'.$episode->id, function () use ($episode) {
+            $canaries = $this->retiredCanaries($episode);
+            $inputs = $this->resultInputs($episode);
             $results = $this->results($episode);
-            DB::transaction(fn () => $this->saveResults($episode, $results));
+            DB::transaction(function () use ($episode, $results, $canaries, $inputs) {
+                $before = $this->resultInputsByOwner($inputs);
+                $current = $this->resultInputsByOwner($this->resultInputs($episode));
+                $stableResults = array_values(array_filter($results, fn (array $result) => ($before[$result['run_id']] ?? []) === ($current[$result['run_id']] ?? [])));
+                $this->saveResults($episode, $stableResults);
+                foreach ($canaries as $run) {
+                    if (($before[$run->id][$run->id]['run'] ?? null) === $run->getRawOriginal()
+                        && $before[$run->id] === ($current[$run->id] ?? [])) {
+                        $this->settleCanary($episode, $run, array_values(array_filter($stableResults, fn (array $result) => $result['run_id'] === $run->id)));
+                    }
+                }
+            });
         });
     }
 
-    private function saveResults(CampaignEpisode $episode, array $results): void
+    public function saveResults(CampaignEpisode $episode, array $results): void
     {
         $known = CampaignEvent::where('campaign_episode_id', $episode->id)->whereIn('kind', ['load_result', 'recovery_result'])
             ->pluck('data')->mapWithKeys(fn (array $result) => [$this->resultKey($result) => true]);
@@ -281,12 +307,34 @@ class CampaignTrade
                 $known->put($key, true);
             }
         }
-        $canaries = AutomationRun::where('campaign_episode_id', $episode->id)->where('strategy', 'trade')
+    }
+
+    private function retiredCanaries(CampaignEpisode $episode): \Illuminate\Database\Eloquent\Collection
+    {
+        return AutomationRun::where('campaign_episode_id', $episode->id)->where('strategy', 'trade')
             ->whereNotNull('started_at')->whereNull('active_agent_id')->whereIn('state', ['completed', 'stopped', 'blocked'])
             ->where(fn ($query) => $query->whereNotNull('plan->canary_family')->orWhere('plan->j59_canary', true))->get();
-        foreach ($canaries as $run) {
-            $this->settleCanary($episode, $run, array_values(array_filter($results, fn (array $result) => $result['run_id'] === $run->id)));
+    }
+
+    public function resultInputs(CampaignEpisode $episode): array
+    {
+        return AutomationRun::where('campaign_episode_id', $episode->id)->whereIn('strategy', ['trade', 'sell_aboard'])
+            ->whereNotNull('started_at')->orderBy('id')->get()->map(fn (AutomationRun $run) => [
+                'id' => $run->id, 'recovery_of' => $run->plan['recovery_of'] ?? null, 'run' => $run->getRawOriginal(),
+            ])->all();
+    }
+
+    private function resultInputsByOwner(array $rows): array
+    {
+        $owners = [];
+        foreach ($rows as $row) {
+            $owners[$row['id']][$row['id']] = $row;
+            if ($row['recovery_of'] !== null) {
+                $owners[$row['recovery_of']][$row['id']] = $row;
+            }
         }
+
+        return $owners;
     }
 
     public function harvestArms(?string $reset = null): void

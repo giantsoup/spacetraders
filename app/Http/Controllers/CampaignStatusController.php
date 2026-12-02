@@ -44,7 +44,7 @@ class CampaignStatusController extends Controller
         $this->authorizeOperator($request);
         $agent = $request->validate(['agent' => 'nullable|string|max:32'])['agent'] ?? null;
         try {
-            $lock->retry('campaign', fn () => $control->pause($control->resolvePrimary($request->user()->id, $agent), 'operator_pause'));
+            $lock->retry('campaign', fn () => $control->pausePrimary($control->resolvePrimary($request->user()->id, $agent)));
         } catch (GameException $exception) {
             throw ValidationException::withMessages(['campaign' => $exception->getMessage()]);
         }

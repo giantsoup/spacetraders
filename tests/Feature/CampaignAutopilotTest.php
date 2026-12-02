@@ -1977,13 +1977,15 @@ class CampaignAutopilotTest extends TestCase
         $episode = CampaignEpisode::findOrFail($run->campaign_episode_id);
         $window = ['LOCAL-1' => now()->subMinutes(10)->toIso8601String()];
         $episode->update(['state' => array_merge($episode->state, ['recovery_since' => $window, 'recovery_attempts_since' => $window])]);
+        $totals = $run->totals;
         foreach ($history as $index => $attempt) {
             $past = $index === 0 ? $run : $run->replicate();
             $past->fill(['active_agent_id' => null, 'state' => $attempt['state'] ?? 'stopped',
                 'ship_symbol' => $attempt['ship_symbol'] ?? 'LOCAL-1',
                 'campaign_episode_id' => array_key_exists('campaign_episode_id', $attempt) ? $attempt['campaign_episode_id'] : $episode->id,
                 'started_at' => ! empty($attempt['before_window']) ? now()->subMinutes(11) : now(),
-                'totals' => array_merge($run->totals, ['sale_proceeds' => $attempt['sale_proceeds'] ?? 0, 'credit_delta' => $attempt['credit_delta'] ?? 0])])->save();
+                'totals' => array_merge($totals, ['sale_proceeds' => $attempt['sale_proceeds'] ?? 0, 'credit_delta' => $attempt['credit_delta'] ?? 0]
+                    + array_intersect_key($attempt, ['transport_presend' => true]))])->save();
         }
         $count = AutomationRun::count();
 
@@ -2045,8 +2047,12 @@ class CampaignAutopilotTest extends TestCase
     public static function recoveryAttemptHistory(): array
     {
         $four = array_fill(0, 4, []);
+        $unsent = ['state' => 'blocked', 'transport_presend' => true];
 
         return [
+            'six transport failures do not count' => [array_fill(0, 6, $unsent), 5, false],
+            'transport failures do not hide five genuine failures' => [[$unsent, [], [], $unsent, [], $unsent, [], $unsent, []], 5, true],
+            'marked run with partial sales breaks the streak' => [[...$four, $unsent + ['sale_proceeds' => 10, 'credit_delta' => -20], []], 5, false],
             'five failures pause' => [[...$four, []], 5, true],
             'four failures start the fifth' => [$four, 5, false],
             'blocked failures count' => [array_fill(0, 5, ['state' => 'blocked']), 5, true],

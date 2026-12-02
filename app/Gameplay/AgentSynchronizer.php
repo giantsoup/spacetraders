@@ -258,7 +258,7 @@ class AgentSynchronizer
         return $fleet;
     }
 
-    private function saveFullShip(Agent $agent, array $snapshot, string $source, ?CarbonImmutable $observedAt = null): Ship
+    public function saveFullShip(Agent $agent, array $snapshot, string $source, ?CarbonImmutable $observedAt = null): Ship
     {
         return DB::transaction(function () use ($agent, $snapshot, $source, $observedAt) {
             $ship = $this->saveShip($agent, $snapshot, full: false, observedAt: $observedAt);

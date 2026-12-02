@@ -1,6 +1,8 @@
 <?php
 
 return [
+    'auto_reconcile' => (bool) env('SPACETRADERS_AUTO_RECONCILE', true),
+    'transport_presend' => (bool) env('SPACETRADERS_TRANSPORT_PRESEND', true),
     'locked_fleet_reuse_seconds' => 30,
     'gate_recon_enabled' => env('SPACETRADERS_GATE_RECON_ENABLED', false),
     'local_engine_enabled' => env('SPACETRADERS_LOCAL_ENGINE_ENABLED', false),

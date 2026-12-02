@@ -1217,6 +1217,60 @@ class CampaignBridgeActionsTest extends TestCase
         $this->assertSame('operator_pause', $primary->fresh()->pause_reason);
     }
 
+    public static function primaryPauseFallbacks(): array
+    {
+        return [
+            'status POST with an exclusive lock' => ['status', LOCK_EX],
+            'status POST with a shared lock' => ['status', LOCK_SH],
+            'CLI with an exclusive lock' => ['cli', LOCK_EX],
+            'CLI with a shared lock' => ['cli', LOCK_SH],
+        ];
+    }
+
+    #[DataProvider('primaryPauseFallbacks')]
+    public function test_primary_pause_upgrades_current_arms_while_another_process_holds_the_agent(string $entry, int $mode): void
+    {
+        [$primary, $agent] = $this->campaign();
+        [$arm, $episode] = $this->arm($primary, $agent);
+        $control = app(CampaignControl::class);
+        $control->pause($primary, 'uncertain_action');
+        $control->pause($arm, 'uncertain_action', $episode);
+        $primary->update(['wait_reason' => 'awaiting_fresh_state']);
+        $timestamp = $primary->fresh()->paused_at;
+        $path = config('gameplay.lock_path').'/'.hash('sha256', 'agent-'.$agent->id).'.lock';
+        $holder = new Process([PHP_BINARY, '-r', <<<'PHP_CODE'
+            $file = fopen($argv[1], 'c');
+            if (! flock($file, (int) $argv[2] | LOCK_NB)) {
+                exit(1);
+            }
+            fwrite(STDOUT, "ready\n");
+            fflush(STDOUT);
+            while (! is_file($argv[1].'.release')) {
+                usleep(20000);
+            }
+            PHP_CODE, $path, (string) $mode]);
+        $holder->setTimeout(15)->start();
+        try {
+            $this->assertTrue($holder->waitUntil(fn ($type, $buffer) => str_contains($buffer, 'ready')));
+            $started = microtime(true);
+            if ($entry === 'status') {
+                $this->post(route('campaign.pause'), ['agent' => $agent->name])->assertSessionHasNoErrors()->assertRedirect();
+            } else {
+                $this->artisan('campaign:pause', ['--agent' => $agent->name])->assertSuccessful();
+            }
+            $this->assertLessThan(2, microtime(true) - $started);
+            $this->assertTrue($holder->isRunning());
+            $this->assertSame('operator_pause', $primary->fresh()->pause_reason);
+            $this->assertSame('operator_pause', $arm->fresh()->pause_reason);
+            $this->assertEquals($timestamp, $primary->fresh()->paused_at);
+            $this->assertSame('awaiting_fresh_state', $primary->fresh()->wait_reason);
+            $this->assertArrayNotHasKey('uncertainty', CampaignEvent::where('campaign_grant_id', $arm->id)->where('kind', 'pause')->latest('id')->firstOrFail()->data);
+        } finally {
+            touch($path.'.release');
+            $holder->wait();
+        }
+    }
+
     public function test_campaign_and_agent_lock_waits_share_one_deadline(): void
     {
         [$primary, $agent] = $this->campaign();
@@ -1233,7 +1287,9 @@ class CampaignBridgeActionsTest extends TestCase
             $holder->start();
             $this->assertTrue($holder->waitUntil(fn ($type, $buffer) => str_contains($buffer, 'ready')));
             $started = microtime(true);
-            (new HostLock)->run('agent-'.$agent->id, fn () => $this->submit($agent, $review)->assertSessionHasErrors('bridge'));
+            (new HostLock)->run('agent-'.$agent->id, fn () => $this->submit($agent, $review)->assertSessionHasErrors([
+                'bridge' => 'The fleet pause could not run while the agent is busy. Use Pause on the campaign status page or campaign:pause --agent='.$agent->name.' to pause the primary and keep uncertainty-paused arms from resuming automatically.',
+            ]));
             $elapsed = microtime(true) - $started;
             $this->assertGreaterThan(9.5, $elapsed);
             $this->assertLessThan(10.75, $elapsed);

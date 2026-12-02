@@ -39,6 +39,19 @@ class FleetMetrics
     /** @var array<string, array<string, array>> kind => key => counts */
     private static array $pending = [];
 
+    private static ?BundleMetrics $bundle = null;
+
+    public static function bufferBundle(BundleMetrics $buffer, callable $work): mixed
+    {
+        $previous = self::$bundle;
+        self::$bundle = $buffer;
+        try {
+            return $work();
+        } finally {
+            self::$bundle = $previous;
+        }
+    }
+
     /** @var list<array{kind: string, ship: string, agent_symbol: ?string, scope: string, value: float, data: string, created_at: string}> advance and director-pass outcome rows */
     private static array $events = [];
 
@@ -160,7 +173,11 @@ class FleetMetrics
     {
         try {
             $agentSymbol = self::resolveAgentSymbol($ship, self::$agent);
-            self::$events[] = ['kind' => $kind, 'ship' => $ship ?? 'shared', 'agent_symbol' => $agentSymbol, 'scope' => 'agent',
+            $events = &self::$events;
+            if (self::$bundle) {
+                $events = &self::$bundle->events;
+            }
+            $events[] = ['kind' => $kind, 'ship' => $ship ?? 'shared', 'agent_symbol' => $agentSymbol, 'scope' => 'agent',
                 'value' => $requests, 'data' => json_encode(['outcome' => $outcome, 'requests' => $requests] + $extra), 'created_at' => now()->toDateTimeString()];
             self::touch();
         } catch (\Throwable) {
@@ -293,14 +310,18 @@ class FleetMetrics
             $borrowed = self::isBorrowed() && $ordinary === true;
             $resetId = $resolvedAgent !== null && $resolvedAgent === self::$agent ? self::$resetId : null;
             $bucketKey = implode('|', [$ship, $resolvedAgent, $scope, $workload, (int) $borrowed, $resetId]);
-            self::$pending[$kind][$bucketKey] ??= ['ship' => $ship, 'agent_symbol' => $resolvedAgent, 'scope' => $scope,
+            $pending = &self::$pending;
+            if (self::$bundle) {
+                $pending = &self::$bundle->pending;
+            }
+            $pending[$kind][$bucketKey] ??= ['ship' => $ship, 'agent_symbol' => $resolvedAgent, 'scope' => $scope,
                 'workload' => $workload, 'borrowed' => $borrowed, 'reset_id' => $resetId, 'reads' => 0, 'writes' => 0];
-            self::$pending[$kind][$bucketKey][$field]++;
+            $pending[$kind][$bucketKey][$field]++;
             if ($ordinary !== null) {
-                self::$pending[$kind][$bucketKey]['ordinary'] = (self::$pending[$kind][$bucketKey]['ordinary'] ?? 0) + (int) $ordinary;
+                $pending[$kind][$bucketKey]['ordinary'] = ($pending[$kind][$bucketKey]['ordinary'] ?? 0) + (int) $ordinary;
             }
             if ($category !== null) {
-                self::$pending[$kind][$bucketKey]['categories'][$category] = (self::$pending[$kind][$bucketKey]['categories'][$category] ?? 0) + 1;
+                $pending[$kind][$bucketKey]['categories'][$category] = ($pending[$kind][$bucketKey]['categories'][$category] ?? 0) + 1;
             }
             self::touch();
         } catch (\Throwable) {
@@ -309,6 +330,9 @@ class FleetMetrics
 
     private static function touch(): void
     {
+        if (self::$bundle) {
+            return;
+        }
         self::$flushedAt ??= (float) now()->getTimestamp();
         if (! self::$hooked) {
             self::$hooked = true;
@@ -321,46 +345,55 @@ class FleetMetrics
 
     public static function flush(): void
     {
+        if (self::$bundle) {
+            return;
+        }
         $pending = self::$pending;
         $events = self::$events;
         self::$pending = [];
         self::$events = [];
         self::$flushedAt = (float) now()->getTimestamp();
-        if ($pending === [] && $events === []) {
-            return;
-        }
         try {
-            $rows = $events;
-            $now = now()->toDateTimeString();
-            foreach ($pending as $kind => $buckets) {
-                foreach ($buckets as $counts) {
-                    $ship = $counts['ship'];
-                    $agentSymbol = $counts['agent_symbol'] ?? null;
-                    $payload = ['reads' => $counts['reads'], 'writes' => $counts['writes']];
-                    if (isset($counts['ordinary'])) {
-                        $payload['ordinary'] = $counts['ordinary'];
-                    }
-                    if (isset($counts['categories'])) {
-                        $payload['categories'] = $counts['categories'];
-                    }
-                    if ($counts['workload']) {
-                        $payload['workload'] = $counts['workload'];
-                    }
-                    if ($counts['borrowed']) {
-                        $payload['borrowed'] = true;
-                    }
-                    if ($counts['reset_id'] !== null) {
-                        $payload['reset_id'] = $counts['reset_id'];
-                    }
-                    $rows[] = ['kind' => $kind, 'ship' => $ship, 'agent_symbol' => $agentSymbol, 'scope' => $counts['scope'],
-                        'value' => $counts['reads'] + $counts['writes'],
-                        'data' => $kind === 'requests' ? json_encode($payload) : null, 'created_at' => $now];
-                }
-            }
-            DB::table('fleet_metrics')->insert($rows);
+            self::persist(new BundleMetrics($pending, $events));
         } catch (\Throwable) {
             // Metrics are diagnostic; losing a batch is acceptable.
         }
+    }
+
+    public static function persist(BundleMetrics $buffer): void
+    {
+        if ($buffer->pending === [] && $buffer->events === []) {
+            return;
+        }
+
+        $rows = $buffer->events;
+        $now = now()->toDateTimeString();
+        foreach ($buffer->pending as $kind => $buckets) {
+            foreach ($buckets as $counts) {
+                $ship = $counts['ship'];
+                $agentSymbol = $counts['agent_symbol'] ?? null;
+                $payload = ['reads' => $counts['reads'], 'writes' => $counts['writes']];
+                if (isset($counts['ordinary'])) {
+                    $payload['ordinary'] = $counts['ordinary'];
+                }
+                if (isset($counts['categories'])) {
+                    $payload['categories'] = $counts['categories'];
+                }
+                if ($counts['workload']) {
+                    $payload['workload'] = $counts['workload'];
+                }
+                if ($counts['borrowed']) {
+                    $payload['borrowed'] = true;
+                }
+                if ($counts['reset_id'] !== null) {
+                    $payload['reset_id'] = $counts['reset_id'];
+                }
+                $rows[] = ['kind' => $kind, 'ship' => $ship, 'agent_symbol' => $agentSymbol, 'scope' => $counts['scope'],
+                    'value' => $counts['reads'] + $counts['writes'],
+                    'data' => $kind === 'requests' ? json_encode($payload) : null, 'created_at' => $now];
+            }
+        }
+        DB::table('fleet_metrics')->insert($rows);
     }
 
     public function untaggedRequestCount(string $agentSymbol, int $windowSeconds = 21600): int
@@ -417,6 +450,9 @@ class FleetMetrics
     /** One scheduler pass: keys director, arms, dispatch (seconds) and lags (seconds), any subset. */
     public function schedulerPass(array $t): void
     {
+        if (self::$bundle) {
+            return;
+        }
         try {
             $lags = array_values(array_filter((array) ($t['lags'] ?? []), 'is_numeric'));
             $data = ['director' => $t['director'] ?? null, 'arms' => $t['arms'] ?? null, 'dispatch' => $t['dispatch'] ?? null,
@@ -424,6 +460,7 @@ class FleetMetrics
                 'pre_dispatched' => $t['pre_dispatched'] ?? 0, 'arms_directed' => $t['arms_directed'] ?? 0,
                 'engine_session_id' => $t['engine_session_id'] ?? null,
                 'pre_dispatch' => $t['pre_dispatch'] ?? null, 'handover_refresh_seconds' => $t['handover_refresh_seconds'] ?? 0,
+                'reconcile_bundle' => json_decode(DB::table('fleet_metrics')->where('kind', 'reconcile_bundle')->latest('id')->value('data') ?? 'null', true),
                 'queue_depth' => DB::table(config('queue.connections.database.table', 'jobs'))->where('queue', 'spacetraders')->count()];
             $total = array_sum(array_map('floatval', array_filter([$data['director'], $data['arms'], $data['dispatch'], $data['pre_dispatch']], 'is_numeric')));
             DB::table('fleet_metrics')->insert(['kind' => 'scheduler', 'ship' => null, 'agent_symbol' => null, 'scope' => 'host',

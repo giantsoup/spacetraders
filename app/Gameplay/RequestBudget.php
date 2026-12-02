@@ -142,7 +142,7 @@ class RequestBudget
 
     private function meshRoomDetail(array $state, string $agent, string $reset, array $limits, array $usage, float $now, ?string $except = null): array
     {
-        $blockedUntil = $usage['host']['blocked_until'];
+        $blockedUntil = $usage['host']['http_blocked_until'] ?? $usage['host']['blocked_until'];
         if ($blockedUntil > $now) {
             return ['room' => 0, 'cause' => 'blocked_until', 'retry_after' => max(1, (int) ceil($blockedUntil - $now))];
         }
@@ -288,6 +288,19 @@ class RequestBudget
         return $this->ordinaryReservation ?? self::tier($priority) > 1;
     }
 
+    private bool $bypassTransportCooldown = false;
+
+    public function withoutTransportCooldown(callable $work): mixed
+    {
+        $previous = $this->bypassTransportCooldown;
+        $this->bypassTransportCooldown = true;
+        try {
+            return $work();
+        } finally {
+            $this->bypassTransportCooldown = $previous;
+        }
+    }
+
     public function reserve(?string $token = null, ?string $account = null, string $priority = 'discovery', float $maxWait = 0.75, ?float $baseMaxWait = null, ?float $deadline = null): void
     {
         $this->ordinaryReservation = null;
@@ -388,15 +401,28 @@ class RequestBudget
                         }
                     }
                 }
+                $pressureDelay = $delay;
+                if (! $this->bypassTransportCooldown) {
+                    $transportDelay = ($state['transport_failures']['blocked_until'] ?? 0) - $now;
+                    if ($transportDelay > $delay && $delay + $waited > $maxWait) {
+                        $secondaryCause = $cause;
+                    }
+                    $considerDelay($transportDelay, 'transport_cooldown');
+                }
                 if ($delay > 0.001) {
                     if ($delay + $waited > $maxWait) {
+                        $transportOnly = $cause === 'transport_cooldown' && $pressureDelay + $waited <= $maxWait;
                         foreach ($keys as $key) {
                             $stats = &$state['buckets'][$key]['usage'];
                             $stats['deferrals']++;
                             $stats['deferred_seconds'] += $delay;
+                            if ($transportOnly) {
+                                $stats['transport_deferrals'] = ($stats['transport_deferrals'] ?? 0) + 1;
+                            }
                         }
                         if ($agentKey !== null) {
-                            $state['agents'][$agentKey]['deferred_at'][] = $now;
+                            $field = $transportOnly ? 'transport_deferred_at' : 'deferred_at';
+                            $state['agents'][$agentKey][$field][] = $now;
                             $state['agents'][$agentKey]['deferrals'] = ($state['agents'][$agentKey]['deferrals'] ?? 0) + 1;
                         }
                     }
@@ -518,6 +544,7 @@ class RequestBudget
     private function pruneAgentWindow(array $entry, float $now): array
     {
         $entry += ['t1' => [], 't24' => [], 'deferrals' => 0, 'deferred_at' => []];
+        $entry['transport_deferred_at'] = array_values(array_filter($entry['transport_deferred_at'] ?? [], fn ($at) => $at > $now - 3600));
         $entry['deferred_at'] = array_values(array_filter($entry['deferred_at'], fn ($at) => $at > $now - 3600));
         $entry['t1'] = array_values(array_filter($entry['t1'], fn ($at) => $at > $now - 3600));
         $entry['t24'] = array_values(array_filter($entry['t24'], fn ($at) => $at > $now - 3600));
@@ -534,6 +561,29 @@ class RequestBudget
         return $tiers;
     }
 
+    public function observeTransportFailure(): void
+    {
+        $this->change(function (array &$state) {
+            $now = $this->now();
+            $previous = $state['transport_failures'] ?? [];
+            $count = ($previous['last_at'] ?? 0) >= $now - 600 ? min(5, ($previous['count'] ?? 0) + 1) : 1;
+            $state['transport_failures'] = [
+                'count' => $count,
+                'last_at' => $now,
+                'blocked_until' => max($previous['blocked_until'] ?? 0, $now + min(120, 10 * 2 ** ($count - 1))),
+            ];
+        });
+    }
+
+    public function requireTransportAvailable(): void
+    {
+        $host = $this->usage()['host'];
+        $delay = $host['transport_blocked_until'] - $this->now();
+        if ($delay > 0) {
+            throw new RequestDeferred('SpaceTraders transport is cooling down.', (int) ceil($delay), 'transport_cooldown');
+        }
+    }
+
     public function observe(Response $response, ?string $token = null, ?string $account = null, ?string $category = null): void
     {
         $this->change(function (&$state) use ($response, $token, $account, $category) {
@@ -545,6 +595,9 @@ class RequestBudget
                 $stats['responses']++;
                 $stats['rate_limits'] += (int) ($response->status() === 429);
                 $stats['server_errors'] += (int) $response->serverError();
+            }
+            if ($response->successful() && isset($state['transport_failures'])) {
+                $state['transport_failures']['count'] = 0;
             }
             $state['host_rate_limits'] = array_values(array_filter($state['host_rate_limits'] ?? [], fn ($at) => $at > $now - 900));
             if ($response->status() === 429) {
@@ -634,6 +687,11 @@ class RequestBudget
                 'last_response' => $bucket['last_response'] ?? null,
             ];
         }
+        $transport = $state['transport_failures'] ?? [];
+        $result['host']['transport_failures'] = $transport;
+        $result['host']['transport_blocked_until'] = $transport['blocked_until'] ?? 0.0;
+        $result['host']['http_blocked_until'] = $result['host']['blocked_until'];
+        $result['host']['blocked_until'] = max($result['host']['http_blocked_until'], $result['host']['transport_blocked_until']);
         $tiers = $this->pruneHostTiers($state['host_tiers'] ?? [], $now);
         $result['host']['tier2_4_last_60_seconds'] = count($tiers['t24']);
         $result['host']['tier1_last_60_seconds'] = count($tiers['t1']);
@@ -665,6 +723,7 @@ class RequestBudget
                 'tier1_reserve_per_hour' => $symbol === 'SHARED' ? 180 : (int) config('gameplay.agent_tier1_reserve_per_hour', 300),
                 'deferrals' => $entry['deferrals'] ?? 0,
                 'deferrals_last_hour' => count($entry['deferred_at']),
+                'transport_deferrals_last_hour' => count($entry['transport_deferred_at']),
             ];
         }
 

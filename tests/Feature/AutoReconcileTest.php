@@ -1,0 +1,454 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Enums\ActionState;
+use App\Enums\RunState;
+use App\Gameplay\AgentSynchronizer;
+use App\Gameplay\AutomationRunner;
+use App\Gameplay\AutoReconcile;
+use App\Gameplay\BundleReadEffects;
+use App\Gameplay\CampaignControl;
+use App\Gameplay\CampaignHealth;
+use App\Gameplay\CreditAccounting;
+use App\Gameplay\FleetMetrics;
+use App\Gameplay\HostLock;
+use App\Gameplay\PositionCleanup;
+use App\Gameplay\RequestBudget;
+use App\Gameplay\ShipCommandExecutor;
+use App\Gameplay\StateChain;
+use App\Jobs\ReconcileUncertainAction;
+use App\Models\Agent;
+use App\Models\AutomationRun;
+use App\Models\CampaignEvent;
+use App\Models\Ship;
+use App\Models\ShipAction;
+use App\Models\User;
+use App\Services\SpaceTradersClient;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Str;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Tests\Support\CampaignBridgeFixture;
+use Tests\Support\FakeSpaceTraders;
+use Tests\TestCase;
+
+final class AutoReconcileTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private const RESET = '2026-11-29';
+
+    private const NEXT_RESET = '2026-12-06T13:00:00Z';
+
+    private const CLAIM = 'auto_reconcile:bundle_claim';
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->travelTo(now()->setDate(2026, 12, 2)->setTime(10, 0));
+        Http::preventStrayRequests();
+    }
+
+    public static function stationaryCases(): array
+    {
+        return [
+            'orbit at original waypoint' => ['orbit', 'IN_ORBIT', 'X1-TEST-ROCK', true],
+            'dock at original waypoint' => ['dock', 'DOCKED', 'X1-TEST-ROCK', true],
+            'orbit elsewhere' => ['orbit', 'IN_ORBIT', 'X1-TEST-PORT', false],
+        ];
+    }
+
+    #[DataProvider('stationaryCases')]
+    public function test_stationary_proof_requires_a_fresh_identity_and_location(string $command, string $status, string $waypoint, bool $confirmed): void
+    {
+        $agent = $this->agent();
+        $before = FakeSpaceTraders::ship();
+        $before['nav']['status'] = $command === 'dock' ? 'IN_ORBIT' : 'DOCKED';
+        $action = $this->action($agent, $command, $before);
+        $after = FakeSpaceTraders::ship(waypoint: $waypoint);
+        $after['nav']['status'] = $status;
+        $this->fake($after);
+
+        $result = app(AutoReconcile::class)->run($action);
+        $this->assertSame($confirmed ? 'confirmed' : 'evidence_ready', $result['status']);
+        $this->assertSame(2, $result['read_count']);
+        Http::assertSentCount(2);
+        Http::assertSent(fn (Request $request) => $request->url() === SpaceTradersClient::BASE_URL.'/' && ! $request->hasHeader('Authorization'));
+        $this->assertSame($confirmed ? ActionState::Confirmed : ActionState::Uncertain, $action->fresh()->state);
+        $this->assertDatabaseCount('credit_reservations', 0);
+        if ($confirmed) {
+            $this->assertSame('observed_stationary_state', $action->fresh()->outcome['auto_reconcile']['source']);
+            $this->assertDatabaseHas('ship_state_chains', ['agent_id' => $agent->id, 'ship_symbol' => $after['symbol']]);
+            $this->assertSame($status, Ship::where('agent_id', $agent->id)->firstOrFail()->snapshot['nav']['status']);
+        } else {
+            $this->assertDatabaseCount('ship_state_chains', 0);
+            $this->assertArrayHasKey("uncertain_action:{$agent->id}:{$agent->reset_id}:{$action->id}", app(CampaignHealth::class)->problems());
+        }
+    }
+
+    public function test_dry_run_resolves_archived_and_connected_prior_reset_actions_without_durable_writes(): void
+    {
+        $agent = $this->agent('2026-11-22');
+        $action = $this->action($agent, 'orbit', FakeSpaceTraders::ship());
+        $this->cacheSchedule();
+        Http::fake();
+        foreach (['connected', 'reset'] as $state) {
+            $agent->update(['connection_state' => $state]);
+            $before = $action->fresh()->getRawOriginal();
+            $runtime = DB::table('game_runtime')->orderBy('key')->get()->all();
+
+            $this->artisan('spacetraders:reconcile-uncertain', ['--agent' => $agent->name, '--action' => $action->id, '--json' => true, '--dry-run' => true])
+                ->expectsOutputToContain('"status":"reset_mismatch"')->assertSuccessful();
+            $this->assertSame($before, $action->fresh()->getRawOriginal());
+            $this->assertEquals($runtime, DB::table('game_runtime')->orderBy('key')->get()->all());
+        }
+        app(AutoReconcile::class)->dispatch();
+        $this->assertSame('reset_mismatch', $action->fresh()->outcome['auto_reconcile']['status']);
+        $before = $action->fresh()->getRawOriginal();
+        app(AutoReconcile::class)->dispatch();
+        $this->assertSame($before, $action->fresh()->getRawOriginal());
+        Http::assertNothingSent();
+    }
+
+    public function test_dispatch_claim_promotes_once_and_blocks_duplicate_jobs_and_live_cli(): void
+    {
+        $agent = $this->agent();
+        $action = $this->action($agent, 'orbit', FakeSpaceTraders::ship());
+        Queue::fake([ReconcileUncertainAction::class]);
+        $recovery = app(AutoReconcile::class);
+        $job = null;
+        $after = FakeSpaceTraders::ship();
+        $after['nav']['status'] = 'IN_ORBIT';
+        $this->fake($after, function () use ($recovery, $action, &$job) {
+            $this->assertSame('running', $this->claim()['state']);
+            $this->assertSame('deferred', $recovery->run($action)['status']);
+            $job->handle($recovery);
+            $recovery->dispatch();
+            Queue::assertPushed(ReconcileUncertainAction::class, 1);
+
+            return null;
+        });
+        $recovery->dispatch();
+        Queue::assertPushed(ReconcileUncertainAction::class, function (ReconcileUncertainAction $queued) use (&$job, $action) {
+            $job = $queued;
+
+            return $queued->actionId === $action->id && $queued->generation === 1;
+        });
+        $this->assertSame('queued', $this->claim()['state']);
+        $job->handle($recovery);
+        $job->handle($recovery);
+
+        $this->assertSame(ActionState::Confirmed, $action->fresh()->state);
+        Http::assertSentCount(2);
+        $this->assertSame(['generation' => 1, 'state' => 'idle'], $this->claim());
+    }
+
+    public function test_cooldown_started_after_reset_defers_before_the_first_authenticated_read(): void
+    {
+        $agent = $this->agent();
+        $action = $this->action($agent, 'orbit', FakeSpaceTraders::ship());
+        $this->fake(FakeSpaceTraders::ship(), statusCallback: fn () => app(RequestBudget::class)->observeTransportFailure());
+        $this->assertSame('deferred', app(AutoReconcile::class)->run($action)['status']);
+        Http::assertSentCount(1);
+        $this->assertSame(0, $action->fresh()->outcome['auto_reconcile']['attempts']);
+        $this->assertArrayNotHasKey('evidence', $action->fresh()->outcome['auto_reconcile']);
+    }
+
+    public static function rejectedCredentials(): array
+    {
+        return [[401, 4001], [400, 4113]];
+    }
+
+    #[DataProvider('rejectedCredentials')]
+    public function test_deferred_auth_effects_and_metrics_do_not_escape_admission(int $status, int $code): void
+    {
+        $agent = $this->agent();
+        $action = $this->action($agent, 'orbit', FakeSpaceTraders::ship());
+        $this->cacheSchedule();
+        $lease = null;
+        $this->fake(FakeSpaceTraders::ship(), function () use (&$lease, $status, $code) {
+            $lease = fopen(config('deployment.path').'/admission.lock', 'c+');
+            $this->assertTrue(flock($lease, LOCK_EX | LOCK_NB));
+            app(FleetMetrics::class)->schedulerPass([]);
+            FleetMetrics::flush();
+
+            return Http::response(['error' => ['code' => $code]], $status);
+        });
+        $pdo = DB::connection()->getPdo();
+        $beforeTimeout = $pdo->query('PRAGMA busy_timeout')->fetchColumn();
+        try {
+            $this->assertSame('deferred', app(AutoReconcile::class)->run($action)['status']);
+        } finally {
+            fclose($lease);
+        }
+
+        $this->assertSame($beforeTimeout, $pdo->query('PRAGMA busy_timeout')->fetchColumn());
+        $this->assertSame('connected', $agent->fresh()->connection_state);
+        $this->assertSame([], $action->fresh()->outcome);
+        $this->assertDatabaseCount('fleet_metrics', 0);
+        $this->assertDatabaseHas('game_runtime', ['key' => $this->scheduleKey()]);
+        $this->assertSame(2, app(RequestBudget::class)->usage()['host']['responses']);
+
+        $agent->fresh()->update(['connection_state' => 'invalid_credential']);
+        DB::table('game_runtime')->where('key', self::CLAIM)->update([
+            'value' => json_encode(array_replace($this->claim(), ['expires_at' => microtime(true) - 1])),
+        ]);
+        $this->assertSame('authority_blocked', app(AutoReconcile::class)->run($action->fresh())['status']);
+        Http::assertSentCount(2);
+    }
+
+    public function test_committed_unauthorized_response_updates_only_the_matching_credential(): void
+    {
+        $agent = $this->agent();
+        $action = $this->action($agent, 'orbit', FakeSpaceTraders::ship());
+        $this->cacheSchedule();
+        $effects = new BundleReadEffects;
+        $effects->record($agent->token_version, $agent->credential(), true);
+        $agent->update(['token' => 'replacement-credential']);
+        $effects->applyCredentialEffect($agent->fresh());
+        $this->assertSame('connected', $agent->fresh()->connection_state);
+        $this->fake(FakeSpaceTraders::ship(), function (Request $request) {
+            $this->assertTrue($request->hasHeader('Authorization', 'Bearer replacement-credential'));
+
+            return Http::response(['error' => ['code' => 4001]], 401);
+        });
+        $result = app(AutoReconcile::class)->run($action);
+        $this->assertSame('retry', $result['status']);
+        $this->assertSame('invalid_credential', $agent->fresh()->connection_state);
+        $this->assertDatabaseMissing('game_runtime', ['key' => $this->scheduleKey()]);
+        $this->assertDatabaseHas('fleet_metrics', ['kind' => 'requests']);
+        $this->assertSame(ActionState::Uncertain, $action->fresh()->state);
+    }
+
+    public function test_reimport_during_an_authenticated_get_is_not_invalidated_by_the_old_response(): void
+    {
+        $agent = $this->agent();
+        $action = $this->action($agent, 'orbit', FakeSpaceTraders::ship());
+        $this->cacheSchedule();
+        $this->fake(FakeSpaceTraders::ship(), function (Request $request) use ($agent) {
+            $this->assertTrue($request->hasHeader('Authorization', 'Bearer fixture-credential'));
+            $agent->fresh()->update(['token' => 'fixture-reimported']);
+
+            return Http::response(['error' => ['code' => 4001]], 401);
+        });
+        $this->assertSame('retry', app(AutoReconcile::class)->run($action)['status']);
+        $this->assertSame('connected', $agent->fresh()->connection_state);
+        $this->assertSame('fixture-reimported', $agent->fresh()->credential());
+        $this->assertDatabaseMissing('game_runtime', ['key' => $this->scheduleKey()]);
+    }
+
+    public function test_event_bound_resume_clears_only_the_uncertainty_pause(): void
+    {
+        ['primary' => $grant, 'agent' => $agent, 'episode' => $episode] = CampaignBridgeFixture::primary(User::factory()->create(), 'LOCAL', self::RESET);
+        $this->cacheSchedule();
+        app(CreditAccounting::class)->baseline($agent);
+        $before = FakeSpaceTraders::ship();
+        $action = $this->action($agent, 'orbit', $before);
+        $control = app(CampaignControl::class);
+        app(HostLock::class)->scoped('agent-'.$agent->id, fn () => $control->pause($grant, 'uncertain_action', $episode));
+        $pause = CampaignEvent::where('campaign_grant_id', $grant->id)->where('kind', 'pause')->sole();
+        $this->assertSame($action->id, $pause->data['uncertainty']['action_id']);
+        $grant->update(['wait_reason' => 'awaiting_fresh_state']);
+        $episode->update(['state->losses_reviewed_at' => now()->subDay()->toIso8601String()]);
+        $beforeState = $episode->fresh()->state;
+        $after = $before;
+        $after['nav']['status'] = 'IN_ORBIT';
+        $this->fake($after);
+        $this->assertSame('confirmed', app(AutoReconcile::class)->run($action)['status']);
+        $this->assertNotNull($grant->fresh()->paused_at);
+
+        $this->assertTrue($control->clearUncertaintyPause($pause->id, hrtime(true) + 2_000_000_000));
+        $this->assertNull($grant->fresh()->paused_at);
+        $this->assertSame('awaiting_fresh_state', $grant->fresh()->wait_reason);
+        $this->assertSame($beforeState, $episode->fresh()->state);
+        $this->assertDatabaseHas('campaign_events', ['campaign_grant_id' => $grant->id, 'kind' => 'resume', 'data->auto' => true, 'data->action_id' => $action->id]);
+    }
+
+    public function test_superseded_running_claim_cannot_commit_or_release_the_new_generation(): void
+    {
+        $agent = $this->agent();
+        $before = FakeSpaceTraders::ship();
+        $action = $this->action($agent, 'orbit', $before);
+        $after = $before;
+        $after['nav']['status'] = 'IN_ORBIT';
+        $replacement = [];
+        $this->fake($after, function () use (&$replacement) {
+            $old = $this->claim();
+            $replacement = array_replace($old, ['generation' => $old['generation'] + 1, 'expires_at' => microtime(true) + 10]);
+            DB::table('game_runtime')->where('key', self::CLAIM)->update(['value' => json_encode($replacement)]);
+
+            return null;
+        });
+        $this->assertSame('deferred', app(AutoReconcile::class)->run($action)['status']);
+        $this->assertSame($replacement, $this->claim());
+        $this->assertSame([], $action->fresh()->outcome);
+        $this->assertDatabaseCount('ship_state_chains', 0);
+        $this->assertDatabaseCount('fleet_metrics', 0);
+    }
+
+    public function test_write_after_ship_fetch_invalidates_the_evidence_version(): void
+    {
+        $agent = $this->agent();
+        $action = $this->action($agent, 'orbit', FakeSpaceTraders::ship());
+        $ship = FakeSpaceTraders::ship();
+        $ship['nav']['status'] = 'IN_ORBIT';
+        $this->fake($ship, function () use ($action) {
+            $action->fresh()->update(['outcome->operator_marker' => true]);
+
+            return null;
+        });
+        $this->assertSame('deferred', app(AutoReconcile::class)->run($action)['status']);
+        $this->assertSame(['operator_marker' => true], $action->fresh()->outcome);
+        $this->assertDatabaseCount('ship_state_chains', 0);
+    }
+
+    public function test_receipt_free_trade_records_four_reads_without_publishing_credits_or_releasing_exposure(): void
+    {
+        $agent = $this->agent();
+        $ship = FakeSpaceTraders::ship();
+        $action = $this->action($agent, 'buy', $ship);
+        $action->update(['arguments' => ['symbol' => 'IRON_ORE', 'units' => 3, 'maxTotal' => 190]]);
+        app(CreditAccounting::class)->baseline($agent);
+        $chain = app(StateChain::class);
+        $chain->reserveCredit($agent, 'test', 'trade_lot', 'buy', 190, $action->id, shipSymbol: $ship['symbol']);
+        $chain->markUncertain($action->id, includeReserved: true);
+        Http::fake([
+            SpaceTradersClient::BASE_URL.'/' => Http::response(['version' => 'test', 'resetDate' => self::RESET, 'serverResets' => ['next' => self::NEXT_RESET]]),
+            SpaceTradersClient::BASE_URL.'/my/ships/'.$ship['symbol'] => Http::response(['data' => $ship]),
+            SpaceTradersClient::BASE_URL.'/my/agent' => Http::response(['data' => ['symbol' => $agent->name, 'credits' => $agent->credits - 190]]),
+            SpaceTradersClient::BASE_URL.'/systems/X1-TEST/waypoints/X1-TEST-ROCK/market' => Http::response(['data' => [
+                'symbol' => 'X1-TEST-ROCK', 'imports' => [], 'exports' => [], 'exchange' => [], 'transactions' => [],
+            ]]),
+        ]);
+        $result = app(AutoReconcile::class)->run($action->refresh());
+        $this->assertSame('evidence_ready', $result['status']);
+        $this->assertSame(4, $result['read_count']);
+        $this->assertSame($agent->credits - 190, $result['evidence']['credits']);
+        $this->assertSame($agent->credits, $agent->fresh()->credits);
+        $this->assertSame(ActionState::Uncertain, $action->fresh()->state);
+        $this->assertArrayNotHasKey('reconciled_at', $action->fresh()->outcome);
+        $this->assertDatabaseHas('credit_reservations', ['ship_action_id' => $action->id, 'state' => 'uncertain', 'exposure' => 190]);
+
+        app(AutoReconcile::class)->run($action->fresh());
+        Http::assertSentCount(4);
+    }
+
+    public static function navigationReceipts(): array
+    {
+        return ['validated HTTP 200 damage receipt' => [true], 'raw HTTP 200 marker' => [false]];
+    }
+
+    #[DataProvider('navigationReceipts')]
+    public function test_lost_navigation_with_damage_requires_a_validated_receipt_and_reobserves_fresh_ship(bool $validated): void
+    {
+        $agent = $this->agent();
+        $before = FakeSpaceTraders::ship();
+        $before['nav']['status'] = 'IN_ORBIT';
+        $after = $before;
+        $after['nav'] = array_replace($before['nav'], [
+            'waypointSymbol' => 'X1-TEST-PORT', 'status' => 'IN_ORBIT',
+            'route' => ['origin' => ['symbol' => 'X1-TEST-ROCK'], 'destination' => ['symbol' => 'X1-TEST-PORT'],
+                'departureTime' => now()->subMinutes(5)->toIso8601String(), 'arrival' => now()->subMinutes(4)->toIso8601String()],
+        ]);
+        $after['fuel']['current'] = 97;
+        $after['engine']['integrity'] = 0.8;
+        $run = AutomationRun::create(['agent_id' => $agent->id, 'active_agent_id' => $agent->id, 'reset_id' => $agent->reset_id,
+            'ship_symbol' => $before['symbol'], 'plan_version' => 8, 'strategy' => 'position', 'state' => RunState::Stopping,
+            'started_at' => now()->subHour(), 'expires_at' => now()->addMinute(), 'stop_requested_at' => now(),
+            'plan' => ['route' => ['mode' => 'CRUISE'], 'initial_credits' => $agent->credits, 'max_spend' => 1000, 'max_loss' => 1000],
+            'totals' => ['credit_delta' => 0]]);
+        $action = $this->action($agent, 'navigate', $before);
+        $transit = array_replace($after['nav'], ['status' => 'IN_TRANSIT']);
+        $action->update(['automation_run_id' => $run->id, 'origin' => 'automation', 'arguments' => ['waypointSymbol' => 'X1-TEST-PORT'],
+            'before_state' => ['ship' => $before, 'credits' => $agent->credits, 'estimate' => ['fuel_estimate' => 3]],
+            'outcome' => ['response_validated' => $validated, 'http_status' => 200, 'response_received_at' => now()->subMinutes(4)->toIso8601String(),
+                'response' => ['nav' => $transit, 'fuel' => $after['fuel'], 'events' => [['symbol' => 'ENGINE_DAMAGE']]]]]);
+        $this->fake($after);
+        $result = app(AutoReconcile::class)->run($action->refresh());
+        $this->assertSame($validated ? 'confirmed' : 'evidence_ready', $result['status']);
+        $this->assertSame($validated ? ActionState::Confirmed : ActionState::Uncertain, $action->fresh()->state);
+        $this->assertSame(RunState::Stopping, $run->fresh()->state);
+        $this->assertDatabaseCount('credit_reservations', 0);
+        if ($validated) {
+            $this->assertSame('retained_validated_receipt', $result['source']);
+            $this->assertSame(0.8, Ship::where('agent_id', $agent->id)->sole()->snapshot['engine']['integrity']);
+            $this->assertSame('IN_ORBIT', Ship::where('agent_id', $agent->id)->sole()->snapshot['nav']['status']);
+            $this->assertSame([$action->id => true], $run->fresh()->totals['applied_action_ids']);
+        }
+        app(AutoReconcile::class)->run($action->fresh());
+        Http::assertSentCount(2);
+    }
+
+    public function test_drift_cleanup_and_deferred_review_survive_real_run_retirement(): void
+    {
+        $agent = $this->agent();
+        $ship = FakeSpaceTraders::ship();
+        $ship['nav']['flightMode'] = 'DRIFT';
+        app(AgentSynchronizer::class)->saveShip($agent, $ship);
+        $run = AutomationRun::create(['agent_id' => $agent->id, 'active_agent_id' => $agent->id, 'reset_id' => $agent->reset_id,
+            'ship_symbol' => $ship['symbol'], 'plan_version' => 8, 'strategy' => 'position', 'state' => RunState::Stopping,
+            'started_at' => now()->subHour(), 'expires_at' => now()->subMinute(), 'stop_requested_at' => now(),
+            'plan' => ['route' => ['mode' => 'DRIFT']], 'totals' => ['credit_delta' => 0]]);
+        $switch = $this->action($agent, 'flight_mode', $ship);
+        $switch->update(['automation_run_id' => $run->id, 'state' => ActionState::Confirmed, 'arguments' => ['flightMode' => 'DRIFT']]);
+        $review = $this->action($agent, 'navigate', $ship);
+        $review->update(['automation_run_id' => $run->id, 'state' => ActionState::Confirmed, 'outcome->position_review_pending' => true]);
+        app(AutomationRunner::class)->finishStop($run, 'Positioning approval expired.');
+        $this->assertNull($run->fresh()->active_agent_id);
+        $this->assertTrue($switch->fresh()->outcome['position_cleanup_pending']);
+        $this->assertTrue($review->fresh()->review_required);
+        $this->assertFalse($review->fresh()->outcome['position_review_pending']);
+
+        $cleanup = app(PositionCleanup::class);
+        $this->assertSame([$review->id], $cleanup->check($agent, [$ship['symbol']], restore: true));
+        $this->assertSame([], $cleanup->check($agent, ['LOCAL-OTHER']));
+        $this->expectExceptionMessage('outstanding DRIFT cleanup');
+        app(ShipCommandExecutor::class)->clear($agent, ship: 'LOCAL-OTHER', command: 'transfer', targetShip: $ship['symbol']);
+    }
+
+    private function agent(string $reset = self::RESET): Agent
+    {
+        return User::factory()->create()->agents()->create(['name' => 'LOCAL', 'token' => 'fixture-credential', 'faction' => 'VOID',
+            'reset_id' => $reset, 'canonical_identity' => AgentSynchronizer::identity($reset, 'LOCAL'), 'credits' => 100_000, 'connection_state' => 'connected']);
+    }
+
+    private function action(Agent $agent, string $command, array $ship): ShipAction
+    {
+        return ShipAction::create(['agent_id' => $agent->id, 'key' => (string) Str::uuid(), 'ship_symbol' => $ship['symbol'],
+            'reset_id' => $agent->reset_id, 'origin' => 'manual', 'command' => $command, 'arguments' => [],
+            'before_state' => ['ship' => $ship, 'credits' => $agent->credits, 'estimate' => []], 'outcome' => [],
+            'state' => 'uncertain', 'expires_at' => now()->subMinutes(3), 'sent_at' => now()->subMinutes(5), 'settled_at' => now()->subMinutes(4)]);
+    }
+
+    private function fake(array $ship, ?callable $shipCallback = null, ?callable $statusCallback = null): void
+    {
+        Http::fake([
+            SpaceTradersClient::BASE_URL.'/' => function () use ($statusCallback) {
+                $statusCallback?->__invoke();
+
+                return Http::response(['version' => 'test', 'resetDate' => self::RESET, 'serverResets' => ['next' => self::NEXT_RESET]]);
+            },
+            SpaceTradersClient::BASE_URL.'/my/ships/'.$ship['symbol'] => fn (Request $request) => $shipCallback?->__invoke($request) ?? Http::response(['data' => $ship]),
+        ]);
+    }
+
+    private function claim(): array
+    {
+        return json_decode(DB::table('game_runtime')->where('key', self::CLAIM)->value('value'), true, flags: JSON_THROW_ON_ERROR);
+    }
+
+    private function cacheSchedule(): void
+    {
+        DB::table('game_runtime')->insert(['key' => $this->scheduleKey(),
+            'value' => json_encode(['reset_id' => self::RESET, 'next_reset' => self::NEXT_RESET, 'observed_at' => now()->subDays(2)->timestamp])]);
+    }
+
+    private function scheduleKey(): string
+    {
+        return 'reset_schedule:'.hash('sha256', SpaceTradersClient::BASE_URL);
+    }
+}

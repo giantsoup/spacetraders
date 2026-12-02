@@ -196,18 +196,21 @@ class MiningCluster
         });
     }
 
-    public function validateForTransport(Agent $agent, int $leaseId, int $actionId, array $context, CarbonImmutable $now): array
+    public function validateForTransport(Agent $agent, int $leaseId, int $actionId, array $context, CarbonImmutable $now, ?int $transportAttempt = null): array
     {
         $lease = $this->leases($agent)->where('id', $leaseId)->first();
         if (! $lease) {
             return ['ok' => false, 'reason' => 'lease_missing'];
         }
 
-        return $this->withWriter($agent, [$lease->source_ship, $lease->receiver_ship], function () use ($agent, $leaseId, $actionId, $context, $now) {
+        return $this->withWriter($agent, [$lease->source_ship, $lease->receiver_ship], function () use ($agent, $leaseId, $actionId, $context, $now, $transportAttempt) {
             $query = $this->leases($agent)->where('id', $leaseId);
             $lease = $query->first();
             if (! $lease || $lease->state !== 'granted') {
                 return ['ok' => false, 'reason' => 'lease_not_granted'];
+            }
+            if ($transportAttempt !== null && (ShipAction::find($actionId)?->outcome['transport_attempt'] ?? null) !== $transportAttempt) {
+                return ['ok' => false, 'reason' => 'lease_attempt_mismatch'];
             }
             if ($now->gte(CarbonImmutable::parse($lease->expires_at, 'UTC'))) {
                 $query->update($this->transition('expired', $now));
@@ -259,24 +262,30 @@ class MiningCluster
             return ['state' => null, 'reason' => 'lease_missing'];
         }
 
-        return $this->withWriter($agent, [$lease->source_ship, $lease->receiver_ship], function () use ($agent, $leaseId, $exactSourceDelta, $exactReceiverDelta, $providerRefusedNoEffect, $now) {
-            $now ??= CarbonImmutable::now();
-            $query = $this->leases($agent)->where('id', $leaseId);
-            $lease = $query->first();
-            if (! $lease || ! in_array($lease->state, self::ACTIVE_LEASE_STATES, true)) {
-                return ['state' => $lease?->state, 'reason' => $lease ? null : 'lease_missing'];
-            }
+        return $this->withWriter($agent, [$lease->source_ship, $lease->receiver_ship],
+            fn () => $this->settleLockedLease($agent, $leaseId, $exactSourceDelta, $exactReceiverDelta, $providerRefusedNoEffect, $now));
+    }
 
-            $next = match (true) {
-                $lease->state === 'granted' && $now->gte(CarbonImmutable::parse($lease->expires_at, 'UTC')) => 'expired',
-                $lease->state !== 'granted' && $exactSourceDelta && $exactReceiverDelta => 'confirmed',
-                $providerRefusedNoEffect && ! $exactSourceDelta && ! $exactReceiverDelta => 'failed',
-                default => 'uncertain',
-            };
-            $query->update($this->transition($next, $now));
+    /** The caller holds both lease locks and owns the settlement transaction. */
+    public function settleLockedLease(Agent $agent, int $leaseId, bool $exactSourceDelta, bool $exactReceiverDelta,
+        bool $providerRefusedNoEffect = false, ?CarbonImmutable $now = null): array
+    {
+        $now ??= CarbonImmutable::now();
+        $query = $this->leases($agent)->where('id', $leaseId);
+        $lease = $query->first();
+        if (! $lease || ! in_array($lease->state, self::ACTIVE_LEASE_STATES, true)) {
+            return ['state' => $lease?->state, 'reason' => $lease ? null : 'lease_missing'];
+        }
 
-            return ['state' => $next, 'reason' => null];
-        });
+        $next = match (true) {
+            $lease->state === 'granted' && $now->gte(CarbonImmutable::parse($lease->expires_at, 'UTC')) => 'expired',
+            $lease->state !== 'granted' && $exactSourceDelta && $exactReceiverDelta => 'confirmed',
+            $providerRefusedNoEffect && ! $exactSourceDelta && ! $exactReceiverDelta => 'failed',
+            default => 'uncertain',
+        };
+        $query->update($this->transition($next, $now));
+
+        return ['state' => $next, 'reason' => null];
     }
 
     public function activeLeasesForShip(Agent $agent, string $shipSymbol): Collection

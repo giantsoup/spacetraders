@@ -8,6 +8,7 @@ use App\Enums\ActionState;
 use App\Enums\RunState;
 use App\Gameplay\AgentSynchronizer;
 use App\Gameplay\AutomationRunner;
+use App\Gameplay\AutoReconcile;
 use App\Gameplay\CampaignPlaybook;
 use App\Gameplay\CampaignTrade;
 use App\Gameplay\CorridorBook;
@@ -18,6 +19,7 @@ use App\Gameplay\FuelPlanner;
 use App\Gameplay\GameException;
 use App\Gameplay\HostLock;
 use App\Gameplay\HullCatalog;
+use App\Gameplay\LockContention;
 use App\Gameplay\MiningCluster;
 use App\Gameplay\MiningPlanner;
 use App\Gameplay\RequestBudget;
@@ -399,6 +401,24 @@ class FleetSaturationCorridorExtractionTest extends TestCase
         $assigner->transitionCanary($this->agent, 'J59', 'eligible');
         $assigner->transitionCanary($this->agent, 'J59', 'canary_in_flight', $run->id);
         $trade = app(CampaignTrade::class);
+        if ($case === 'late retirement') {
+            $run->update(['active_agent_id' => $this->agent->id, 'state' => RunState::Running]);
+            $interleaved = new class($run) extends CampaignTrade
+            {
+                public function __construct(private AutomationRun $run) {}
+
+                public function results(CampaignEpisode $episode): array
+                {
+                    $results = parent::results($episode);
+                    $this->run->update(['state' => RunState::Completed, 'active_agent_id' => null]);
+
+                    return $results;
+                }
+            };
+            $interleaved->recordResults($episode);
+            $this->assertSame('canary_in_flight', $assigner->canaryState($this->agent, 'J59')['state']);
+            $this->assertDatabaseMissing('campaign_events', ['kind' => 'load_result', 'data->run_id' => $run->id]);
+        }
         $trade->recordResults($episode);
         $state = $assigner->canaryState($this->agent, 'J59');
         $this->assertSame($expected, $state['state']);
@@ -412,6 +432,7 @@ class FleetSaturationCorridorExtractionTest extends TestCase
     {
         return [
             'three verified loads' => ['verified', 'passed'],
+            'retirement after harvest started' => ['late retirement', 'passed'],
             'short sale' => ['short sale', 'held'],
             'wrong buyer' => ['wrong buyer', 'held'],
             'low realization' => ['below proof ratio', 'held'],
@@ -987,6 +1008,74 @@ class FleetSaturationCorridorExtractionTest extends TestCase
         $this->assertSame([], $tender->refresh()->totals['unsold']);
     }
 
+    public function test_stale_transfer_attempt_cannot_advance_or_expire_the_current_lease(): void
+    {
+        [, , $intent] = $this->readyTransfer();
+        $intent->update(['outcome->transport_attempt' => 2]);
+        $lease = $this->lease($intent);
+        $cluster = app(MiningCluster::class);
+        foreach ([0, 60] as $delay) {
+            $this->advanceTime($delay);
+            $this->assertSame('lease_attempt_mismatch', $cluster->validateForTransport($this->agent, $lease->id, $intent->id, [], $this->instant(), 1)['reason']);
+            $this->assertSame(ActionState::Pending, $intent->fresh()->state);
+            $this->assertSame('granted', $this->lease($intent)->state);
+        }
+        $this->assertSame('lease_expired', $cluster->validateForTransport($this->agent, $lease->id, $intent->id, [], $this->instant(), 2)['reason']);
+        $this->assertSame('expired', $this->lease($intent)->state);
+    }
+
+    public function test_bundle_reconciles_exact_leased_transfer_only_after_obtaining_both_lease_locks(): void
+    {
+        [$miner, $tender, $intent] = $this->readyTransfer();
+        $this->installProvider(function (Request $request): void {
+            if (str_ends_with($request->url(), '/transfer')) {
+                $this->provider['writes'][] = ['path' => '/my/ships/'.self::MINER.'/transfer', 'arguments' => $request->data()];
+
+                throw new ConnectionException('Synthetic lost transfer response.');
+            }
+        });
+        $this->execute($intent);
+        $this->assertSame(ActionState::Uncertain, $intent->state, $intent->message ?? '');
+        $this->setProviderCargo(self::MINER, 0);
+        $this->setProviderCargo(self::TENDER, 7);
+        $heldKey = 'agent-'.$this->agent->id.'-ship-'.self::TENDER;
+        $held = fopen(config('gameplay.lock_path').'/'.hash('sha256', $heldKey).'.lock', 'c');
+        $this->assertTrue(flock($held, LOCK_EX | LOCK_NB));
+        $calls = count($this->provider['calls']);
+        try {
+            $this->assertSame('deferred', app(AutoReconcile::class)->run($intent)['status']);
+            $this->assertCount($calls, $this->provider['calls']);
+            $this->assertSame('uncertain', $this->lease($intent)->state);
+        } finally {
+            fclose($held);
+        }
+
+        $snapshot = [];
+        $elapsed = null;
+        $started = microtime(true);
+        $this->installProvider(function (Request $request) use (&$snapshot, &$elapsed) {
+            $locks = app(HostLock::class);
+            $agentKey = 'agent-'.$this->agent->id;
+            $snapshot[] = [$locks->holdsExclusive($agentKey.'-ship-'.self::MINER), $locks->holdsExclusive($agentKey.'-ship-'.self::TENDER)];
+            if ($elapsed === null) {
+                $dispatch = microtime(true);
+                app(AutoReconcile::class)->dispatch();
+                $elapsed = microtime(true) - $dispatch;
+            }
+            usleep(900000);
+        });
+        $result = app(AutoReconcile::class)->run($intent->refresh());
+        $duration = microtime(true) - $started;
+        $this->assertSame('confirmed', $result['status']);
+        $this->assertSame('observed_exact_transfer', $result['source']);
+        $this->assertSame(3, $result['read_count']);
+        $this->assertSame([[true, true], [true, true], [true, true]], $snapshot);
+        $this->assertGreaterThanOrEqual(2.5, $duration);
+        $this->assertLessThan(8, $duration);
+        $this->assertLessThan(2, $elapsed);
+        $this->assertTransferConfirmedOnce($miner, $tender, $intent);
+    }
+
     #[DataProvider('changedRendezvous')]
     public function test_v8_rechecks_rendezvous_after_the_write_budget(string $change): void
     {
@@ -1081,6 +1170,45 @@ class FleetSaturationCorridorExtractionTest extends TestCase
         $this->setProviderCargo(self::TENDER, 7);
         $executor->reconcile($this->agent, $intent);
         $this->assertTransferConfirmedOnce($miner, $tender, $intent);
+    }
+
+    public static function independentStationaryProofs(): array
+    {
+        return ['orbit' => ['orbit', 'DOCKED', 'IN_ORBIT'], 'dock' => ['dock', 'IN_ORBIT', 'DOCKED']];
+    }
+
+    #[DataProvider('independentStationaryProofs')]
+    public function test_split_bundle_commits_stationary_proof_under_a_shared_agent_boundary(string $command, string $origin, string $destination): void
+    {
+        $this->extractionWorld();
+        $ship = $this->savedShip(self::MINER);
+        $ship['nav']['status'] = $origin;
+        $action = ShipAction::create(['agent_id' => $this->agent->id, 'reset_id' => $this->agent->reset_id, 'ship_symbol' => self::MINER,
+            'key' => 'split-recovery-'.$command, 'origin' => 'manual', 'state' => 'uncertain', 'command' => $command, 'arguments' => [],
+            'before_state' => ['ship' => $ship, 'credits' => $this->agent->credits, 'estimate' => []],
+            'sent_at' => now()->subMinute(), 'settled_at' => now(), 'expires_at' => now()->addMinute()]);
+        $index = array_search(self::MINER, array_column($this->provider['ships'], 'symbol'), true);
+        $this->provider['ships'][$index]['nav']['status'] = $destination;
+        $checked = false;
+        $this->installProvider(function (Request $request) use (&$checked) {
+            if (str_ends_with($request->url(), '/my/ships/'.self::MINER)) {
+                $locks = app(HostLock::class);
+                $this->assertTrue($locks->holdsShared('agent-'.$this->agent->id));
+                $this->assertTrue($locks->holdsExclusive('ship-'.$this->agent->id.'-'.self::MINER));
+                $otherProcess = new HostLock;
+                $this->assertTrue($otherProcess->lockedAgentAndShips($this->agent->id, [self::TENDER], false, fn () => true, seconds: 0));
+                try {
+                    $otherProcess->lockedAgentAndShips($this->agent->id, [self::MINER], false, fn () => $this->fail('The actor lock was not held.'), seconds: 0);
+                } catch (LockContention) {
+                    $checked = true;
+                }
+            }
+        });
+        $this->assertSame('confirmed', app(AutoReconcile::class)->run($action)['status']);
+        $this->assertTrue($checked);
+        $this->assertSame($destination, $this->savedShip(self::MINER)['nav']['status']);
+        $this->assertDatabaseHas('ship_state_chains', ['agent_id' => $this->agent->id, 'ship_symbol' => self::MINER]);
+        $this->assertDatabaseCount('credit_reservations', 0);
     }
 
     private function extractionWorld(bool $stationary = false, float $mountCondition = 1): CampaignEpisode

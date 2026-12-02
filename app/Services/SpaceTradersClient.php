@@ -7,9 +7,11 @@ use App\Gameplay\FleetMetrics;
 use App\Gameplay\GameException;
 use App\Gameplay\RequestBudget;
 use App\Gameplay\RequestDeferred;
+use GuzzleHttp\Psr7\Uri;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 
@@ -30,6 +32,19 @@ class SpaceTradersClient
     private array $reads = [];
 
     private ?float $scopeDeadline = null;
+
+    private bool $bypassTransportCooldown = false;
+
+    public function settlementReads(callable $work): mixed
+    {
+        $previous = $this->bypassTransportCooldown;
+        $this->bypassTransportCooldown = true;
+        try {
+            return $work();
+        } finally {
+            $this->bypassTransportCooldown = $previous;
+        }
+    }
 
     private static int $writes = 0;
 
@@ -69,6 +84,11 @@ class SpaceTradersClient
         }
     }
 
+    protected function baseUrl(): string
+    {
+        return self::BASE_URL;
+    }
+
     public function request(string $method, string $path, array $data = [], ?string $token = null, ?float $deadline = null, ?string $account = null, ?callable $beforeTransport = null, ?string $agentSymbol = null, bool $fresh = false): Response
     {
         $deadline = $this->scopeDeadline === null ? $deadline : min($this->scopeDeadline, $deadline ?? $this->scopeDeadline);
@@ -92,14 +112,19 @@ class SpaceTradersClient
             // Short waits apply to writes too; actual error backoffs still defer before transport.
             $baseMaxWait = 2.0;
             $maxWait = min($baseMaxWait, max(0, $remaining - 0.1));
-            RequestBudget::forAgent($agentSymbol, fn () => $budget->reserve($token, $account, $priority, $maxWait, $baseMaxWait, $deadline));
+            $reserve = fn () => RequestBudget::forAgent($agentSymbol, fn () => $budget->reserve($token, $account, $priority, $maxWait, $baseMaxWait, $deadline));
+            if ($read && $this->bypassTransportCooldown) {
+                $budget->withoutTransportCooldown($reserve);
+            } else {
+                $reserve();
+            }
             $remaining = ($deadline ?? INF) - microtime(true);
         }
         $timeout = min(30, $remaining);
         if ($timeout < 0.1) {
             throw (new RequestDeferred('Investigation elapsed-time limit reached before transport.', 5, delaySource: 'transport_deadline', deadlineCapped: true))->withDeadline($deadline);
         }
-        $request = Http::baseUrl(self::BASE_URL)
+        $request = Http::baseUrl($this->baseUrl())
             ->acceptJson()
             ->connectTimeout(min(10, $timeout))
             ->timeout($timeout)
@@ -128,7 +153,32 @@ class SpaceTradersClient
         $category = FleetMetrics::category($method, $path);
         FleetMetrics::count($method, $path, $category, $agentSymbol,
             host: $token === null && $agentSymbol === null && FleetMetrics::currentAgent() === null, ordinary: $budget->usedOrdinaryCapacity($priority));
-        $response = $request->send(strtoupper($method), $path, $options);
+        $method = strtoupper($method);
+        $uri = new Uri($this->baseUrl().'/'.ltrim($path, '/'));
+        if (isset($options['query'])) {
+            $query = $options['query'];
+            $uri = $uri->withQuery(is_array($query) ? http_build_query($query, '', '&', PHP_QUERY_RFC3986) : $query);
+        }
+        $diagnostics = new TransportDiagnostics((string) $uri, $method);
+        $request->withOptions(['on_stats' => $diagnostics->record(...)]);
+        $request->setHandler($diagnostics->terminal());
+        try {
+            $response = $request->send($method, $path, $options);
+        } catch (ConnectionException $exception) {
+            $failure = $diagnostics->failure($exception->getPrevious() ?? $exception);
+            if ($failure['connection_failure']) {
+                try {
+                    $budget->observeTransportFailure();
+                } catch (\Throwable) {
+                    try {
+                        Log::warning('SpaceTraders transport cooldown could not be recorded.', $failure);
+                    } catch (\Throwable) {
+                        // Preserve the original connection cause even if logging is unavailable.
+                    }
+                }
+            }
+            throw new TransportConnectionException($exception, $failure);
+        }
         $budget = app(RequestBudget::class);
         try {
             $budget->observe($response, $token, $account, $category);

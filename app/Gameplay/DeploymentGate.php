@@ -336,6 +336,61 @@ class DeploymentGate
         return true;
     }
 
+    public function admitRecovery(callable $work): mixed
+    {
+        $path = $this->path();
+        $lock = @fopen($path.'/admission.lock', 'c+');
+        if ($lock === false) {
+            throw new RuntimeException('Cannot open deployment admission.');
+        }
+        try {
+            if (! flock($lock, LOCK_EX | LOCK_NB, $wouldBlock)) {
+                if ($wouldBlock) {
+                    throw new LockContention('Deployment admission is busy.');
+                }
+                throw new RuntimeException('Cannot lock deployment admission.');
+            }
+            if ($this->readAdmissionState($path)['phase'] !== 'open') {
+                throw new RequestDeferred('Deployment closed gameplay admission.', 5, 'deployment_admission');
+            }
+
+            return $work();
+        } finally {
+            fclose($lock);
+        }
+    }
+
+    private function readAdmissionState(string $path): array
+    {
+        $state = is_file($path.'/state.json') ? json_decode(file_get_contents($path.'/state.json'), true, flags: JSON_THROW_ON_ERROR) :
+            ['version' => self::VERSION, 'phase' => 'open', 'generation' => null, 'participants' => [], 'required' => [], 'outcome' => null];
+        if (($state['version'] ?? null) !== self::VERSION || ! in_array($state['phase'] ?? null, ['open', 'draining', 'closed'], true)
+            || ! is_array($state['participants'] ?? null) || ! is_array($state['required'] ?? null)
+            || ! array_key_exists('generation', $state) || ! array_key_exists('outcome', $state)) {
+            throw new RuntimeException('Unsupported deployment protocol. Keep gameplay gated and use compatible release code.');
+        }
+        if ($state['phase'] !== 'open' && (($state['runtime_identity'] ?? null) !== $this->runtimeIdentity()
+            || ! is_string($state['generation']) || ! is_string($state['deadline'] ?? null) || ! is_bool($state['queue_was_paused'] ?? null))) {
+            throw new RuntimeException('Deployment runtime identity or closed contract differs. Keep gameplay gated and restore shared paths.');
+        }
+        foreach ($state['participants'] as $id => $participant) {
+            if (! preg_match('/\A[0-9a-f]{32}\z/', $id) || ! is_array($participant)
+                || ! in_array($participant['role'] ?? null, ['web', 'worker', 'scheduler', 'dispatch'], true)
+                || ! is_bool($participant['busy'] ?? null) || ! is_bool($participant['finished'] ?? null)
+                || ! array_key_exists('ack', $participant)) {
+                throw new RuntimeException('Invalid deployment participant contract. Keep gameplay gated.');
+            }
+        }
+        foreach ($state['required'] as $id) {
+            if (! is_string($id) || ! preg_match('/\A[0-9a-f]{32}\z/', $id)
+                || ($state['phase'] !== 'open' && ! isset($state['participants'][$id]))) {
+                throw new RuntimeException('Invalid deployment acknowledgement contract. Keep gameplay gated.');
+            }
+        }
+
+        return $state;
+    }
+
     private function locked(callable $work): mixed
     {
         $path = $this->path();
@@ -344,31 +399,7 @@ class DeploymentGate
             throw new RuntimeException('Cannot lock deployment admission.');
         }
         try {
-            $state = is_file($path.'/state.json') ? json_decode(file_get_contents($path.'/state.json'), true, flags: JSON_THROW_ON_ERROR) :
-                ['version' => self::VERSION, 'phase' => 'open', 'generation' => null, 'participants' => [], 'required' => [], 'outcome' => null];
-            if (($state['version'] ?? null) !== self::VERSION || ! in_array($state['phase'] ?? null, ['open', 'draining', 'closed'], true)
-                || ! is_array($state['participants'] ?? null) || ! is_array($state['required'] ?? null)
-                || ! array_key_exists('generation', $state) || ! array_key_exists('outcome', $state)) {
-                throw new RuntimeException('Unsupported deployment protocol. Keep gameplay gated and use compatible release code.');
-            }
-            if ($state['phase'] !== 'open' && (($state['runtime_identity'] ?? null) !== $this->runtimeIdentity()
-                || ! is_string($state['generation']) || ! is_string($state['deadline'] ?? null) || ! is_bool($state['queue_was_paused'] ?? null))) {
-                throw new RuntimeException('Deployment runtime identity or closed contract differs. Keep gameplay gated and restore shared paths.');
-            }
-            foreach ($state['participants'] as $id => $participant) {
-                if (! preg_match('/\A[0-9a-f]{32}\z/', $id) || ! is_array($participant)
-                    || ! in_array($participant['role'] ?? null, ['web', 'worker', 'scheduler', 'dispatch'], true)
-                    || ! is_bool($participant['busy'] ?? null) || ! is_bool($participant['finished'] ?? null)
-                    || ! array_key_exists('ack', $participant)) {
-                    throw new RuntimeException('Invalid deployment participant contract. Keep gameplay gated.');
-                }
-            }
-            foreach ($state['required'] as $id) {
-                if (! is_string($id) || ! preg_match('/\A[0-9a-f]{32}\z/', $id)
-                    || ($state['phase'] !== 'open' && ! isset($state['participants'][$id]))) {
-                    throw new RuntimeException('Invalid deployment acknowledgement contract. Keep gameplay gated.');
-                }
-            }
+            $state = $this->readAdmissionState($path);
             if ($state['phase'] === 'draining' && now()->gte($state['deadline'])) {
                 $this->restore($state, 'aborted_timeout');
                 $this->save($state);
