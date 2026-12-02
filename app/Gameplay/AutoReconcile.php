@@ -173,13 +173,14 @@ final class AutoReconcile
 
     private function handleBundleFailure(ShipAction $action, ?array $claim, \Throwable $exception, int $started): array
     {
-        $deferral = $exception instanceof LockContention || $exception instanceof RequestDeferred || $this->sqliteBusy($exception);
+        $lockDeferral = $exception instanceof LockContention || $this->sqliteBusy($exception);
+        $deferral = $lockDeferral || $exception instanceof RequestDeferred;
         if (! $deferral) {
             $this->logFailure($action->id, $exception);
         }
         if ($claim !== null) {
             $retry = $exception instanceof GameException ? max(2, $exception->retryAfter) : 5;
-            $this->defer($action, $claim, $retry, $deferral, $started);
+            $this->defer($action, $claim, $retry, $deferral, $lockDeferral, $started);
         }
 
         return ['status' => $deferral ? 'deferred' : 'error'];
@@ -441,14 +442,14 @@ final class AutoReconcile
         return hash('sha256', json_encode($action->getRawOriginal(), JSON_THROW_ON_ERROR));
     }
 
-    private function defer(ShipAction $action, array $claim, int $retry, bool $deferral, int $started): void
+    private function defer(ShipAction $action, array $claim, int $retry, bool $deferral, bool $lockDeferral, int $started): void
     {
         try {
-            $this->guarded(function () use ($action, $claim, $retry, $deferral, $started) {
+            $this->guarded(function () use ($action, $claim, $retry, $deferral, $lockDeferral, $started) {
                 $this->assertRunning($claim);
                 $result = $this->disposition($action, $deferral ? 'deferred' : 'retry', 0, $retry);
                 if ($this->executor->unchangedUncertainty($action)->update(['outcome' => $this->withDisposition($action, $result)])) {
-                    $this->recordMetrics(new BundleMetrics, $claim, $started, $result['status']);
+                    $this->recordMetrics(new BundleMetrics, $claim, $started, $result['status'], $lockDeferral);
                 }
                 $this->assertRunning($claim);
                 $this->release($claim);
@@ -559,16 +560,17 @@ final class AutoReconcile
 
     private function runtimeWrite(string $key, mixed $value): void
     {
-        DB::table('game_runtime')->upsert([['key' => $key, 'value' => json_encode($value, JSON_THROW_ON_ERROR)]], ['key'], ['value']);
+        DB::table('game_runtime')->upsert([['key' => $key, 'value' => json_encode($value, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION)]], ['key'], ['value']);
     }
 
-    private function recordMetrics(BundleMetrics $buffer, array $claim, int $started, string $status): void
+    private function recordMetrics(BundleMetrics $buffer, array $claim, int $started, string $status, bool $lockDeferral = false): void
     {
         $duration = (hrtime(true) - $started) / 1e9;
         $buffer->events[] = ['kind' => 'reconcile_bundle', 'ship' => null, 'agent_symbol' => null, 'scope' => 'host',
             'value' => $duration, 'created_at' => now()->toDateTimeString(), 'data' => json_encode([
                 'queue_wait' => max(0, $claim['deadline'] - 8 - $claim['queued_at']),
                 'duration' => $duration,
+                'lock_deferrals' => (int) $lockDeferral,
                 'status' => $status,
             ], JSON_THROW_ON_ERROR)];
         FleetMetrics::persist($buffer);

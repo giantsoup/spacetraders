@@ -1046,6 +1046,8 @@ class FleetSaturationCorridorExtractionTest extends TestCase
             $this->assertSame('deferred', app(AutoReconcile::class)->run($intent)['status']);
             $this->assertCount($calls, $this->provider['calls']);
             $this->assertSame('uncertain', $this->lease($intent)->state);
+            $metrics = json_decode(DB::table('fleet_metrics')->where('kind', 'reconcile_bundle')->latest('id')->value('data'), true, flags: JSON_THROW_ON_ERROR);
+            $this->assertSame(1, $metrics['lock_deferrals']);
         } finally {
             fclose($held);
         }

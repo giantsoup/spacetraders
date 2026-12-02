@@ -49,7 +49,7 @@ class CampaignHealth
         return ShipAction::where('state', 'uncertain')->whereIn('outcome->auto_reconcile->status', ['evidence_ready', 'unavailable', 'authority_blocked'])
             ->when($agent, fn ($query) => $query->where('agent_id', $agent->id)->where('reset_id', $agent->reset_id))
             ->orderBy('id')->get()->mapWithKeys(fn (ShipAction $action) => [
-                "uncertain_action:{$action->agent_id}:{$action->reset_id}:{$action->id}" => "Action #{$action->id} needs operator review. Inspect its reconciliation evidence on the flight deck.",
+                "uncertain_action:{$action->agent_id}:{$action->reset_id}:{$action->id}" => "Action #{$action->id} needs operator review. Inspect its reconciliation evidence on the flight deck at ".route('agents.show', ['agent' => $action->agent_id]).'#activity',
             ])->all();
     }
 

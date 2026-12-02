@@ -11,6 +11,7 @@ use App\Gameplay\BundleReadEffects;
 use App\Gameplay\CampaignControl;
 use App\Gameplay\CampaignHealth;
 use App\Gameplay\CreditAccounting;
+use App\Gameplay\DeploymentGate;
 use App\Gameplay\FleetMetrics;
 use App\Gameplay\HostLock;
 use App\Gameplay\PositionCleanup;
@@ -160,19 +161,29 @@ final class AutoReconcileTest extends TestCase
 
     public static function rejectedCredentials(): array
     {
-        return [[401, 4001], [400, 4113]];
+        return [
+            'held admission with 401' => [401, 4001, false],
+            'held admission with 4113' => [400, 4113, false],
+            'deployment close wins before 401' => [401, 4001, true],
+            'deployment close wins before 4113' => [400, 4113, true],
+        ];
     }
 
     #[DataProvider('rejectedCredentials')]
-    public function test_deferred_auth_effects_and_metrics_do_not_escape_admission(int $status, int $code): void
+    public function test_deferred_auth_effects_and_metrics_do_not_escape_admission(int $status, int $code, bool $close): void
     {
         $agent = $this->agent();
         $action = $this->action($agent, 'orbit', FakeSpaceTraders::ship());
         $this->cacheSchedule();
+        config(['cache.default' => 'file', 'cache.stores.file.path' => config('gameplay.lock_path').'/cache']);
         $lease = null;
-        $this->fake(FakeSpaceTraders::ship(), function () use (&$lease, $status, $code) {
-            $lease = fopen(config('deployment.path').'/admission.lock', 'c+');
-            $this->assertTrue(flock($lease, LOCK_EX | LOCK_NB));
+        $this->fake(FakeSpaceTraders::ship(), function () use (&$lease, $status, $code, $close) {
+            if ($close) {
+                $this->assertSame('draining', app(DeploymentGate::class)->close('recovery-test-deployment')['phase']);
+            } else {
+                $lease = fopen(config('deployment.path').'/admission.lock', 'c+');
+                $this->assertTrue(flock($lease, LOCK_EX | LOCK_NB));
+            }
             app(FleetMetrics::class)->schedulerPass([]);
             FleetMetrics::flush();
 
@@ -183,7 +194,9 @@ final class AutoReconcileTest extends TestCase
         try {
             $this->assertSame('deferred', app(AutoReconcile::class)->run($action)['status']);
         } finally {
-            fclose($lease);
+            if (is_resource($lease)) {
+                fclose($lease);
+            }
         }
 
         $this->assertSame($beforeTimeout, $pdo->query('PRAGMA busy_timeout')->fetchColumn());
