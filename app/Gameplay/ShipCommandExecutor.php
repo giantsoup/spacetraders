@@ -1776,8 +1776,7 @@ class ShipCommandExecutor
     {
         return ShipAction::whereKey($expected->id)->where('agent_id', $expected->agent_id)->where('reset_id', $expected->reset_id)
             ->where('command', $expected->command)->where('automation_run_id', $expected->automation_run_id)
-            ->where('state', $expected->state)->where('sent_at', $expected->getRawOriginal('sent_at'))
-            ->when(isset($expected->outcome['transport_attempt']), fn (Builder $query) => $query->where('outcome->transport_attempt', $expected->outcome['transport_attempt']));
+            ->where('state', $expected->state)->where('sent_at', $expected->getRawOriginal('sent_at'));
     }
 
     private function whilePurchaseUnsent(Builder $query): Builder

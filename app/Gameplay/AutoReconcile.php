@@ -86,18 +86,20 @@ final class AutoReconcile
     private function enqueueDue(?string $session, int $deadline): void
     {
         $now = now()->timestamp;
-        $cursor = (int) DB::table('game_runtime')->where('key', self::CURSOR)->value('value');
-        $actions = ShipAction::where('state', ActionState::Uncertain)->where('review_required', false)
+        $cursor = json_decode(DB::table('game_runtime')->where('key', self::CURSOR)->value('value') ?? '{}', true, flags: JSON_THROW_ON_ERROR);
+        $due = "coalesce(json_extract(outcome, '$.auto_reconcile.next_eligible_at'), unixepoch(coalesce(settled_at, sent_at, updated_at)), 0)";
+        $since = $cursor['due_at'] ?? 0;
+        $actions = ShipAction::select('*')->selectRaw($due.' AS recovery_due_at')->where('state', ActionState::Uncertain)->where('review_required', false)
             ->where(fn ($query) => $query->whereNull('outcome->auto_reconcile->status')->orWhereNotIn('outcome->auto_reconcile->status', self::TERMINAL))
-            ->whereRaw("coalesce(json_extract(outcome, '$.auto_reconcile.next_eligible_at'), 0) <= ?", [$now])
-            ->orderByRaw("coalesce(json_extract(outcome, '$.auto_reconcile.next_eligible_at'), unixepoch(coalesce(settled_at, sent_at, updated_at)) + 0, 0)")
-            ->orderByRaw('CASE WHEN id > ? THEN 0 ELSE 1 END', [$cursor])->orderBy('id')->limit(2)->get();
+            ->whereRaw($due.' <= ?', [$now])
+            ->orderByRaw('CASE WHEN ('.$due.' > ? OR ('.$due.' = ? AND id > ?)) THEN 0 ELSE 1 END', [$since, $since, $cursor['id'] ?? 0])
+            ->orderBy('recovery_due_at')->orderBy('id')->limit(2)->get();
 
         foreach ($actions as $action) {
             if (hrtime(true) >= $deadline) {
                 break;
             }
-            $this->runtimeWrite(self::CURSOR, $action->id);
+            $this->runtimeWrite(self::CURSOR, ['id' => $action->id, 'due_at' => $action->recovery_due_at]);
             try {
                 $agent = Agent::findOrFail($action->agent_id);
                 $report = $this->inspect($action, $agent);
@@ -113,10 +115,6 @@ final class AutoReconcile
                 }
                 $queued = DB::transaction(function () use ($action, $session) {
                     if ($this->inUse($this->claim()) || ! $this->executor->unchangedUncertainty($action)->exists()) {
-                        return false;
-                    }
-                    $waiting = $this->disposition($action, 'queued', 0, retry: 30);
-                    if ($this->executor->unchangedUncertainty($action)->update(['outcome' => $this->withDisposition($action, $waiting)]) !== 1) {
                         return false;
                     }
                     $claim = $this->newClaim($action->refresh(), $session, 'queued');
