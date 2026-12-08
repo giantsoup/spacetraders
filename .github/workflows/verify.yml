@@ -75,7 +75,7 @@ jobs:
           ./scripts/composer install --no-interaction --prefer-dist
           ./scripts/composer validate --strict
           ./scripts/composer check-platform-reqs
-          npm install --prefix "$RUNNER_TEMP/ops01-pnpm" --no-audit --no-fund pnpm@12.16.1
+          npm install --prefix "$RUNNER_TEMP/ops01-pnpm" --no-audit --no-fund pnpm@12.28.0
           echo "$RUNNER_TEMP/ops01-pnpm/node_modules/.bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/ops01-pnpm/node_modules/.bin/pnpm" install --frozen-lockfile --strict-peer-dependencies
           node node_modules/playwright/cli.js install --with-deps chromium

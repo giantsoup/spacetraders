@@ -7,7 +7,7 @@ pnpm_bin="${PNPM_BIN:-pnpm}"
 export PHP_BIN="$php_bin"
 "$php_bin" scripts/runtime-preflight.php
 python3 scripts/verify-runtime.py
-[[ "$("$pnpm_bin" --version)" == "12.16.1" ]]
+[[ "$("$pnpm_bin" --version)" == "12.28.0" ]]
 PNPM_BIN="$pnpm_bin" node scripts/verify-build-sources.mjs
 node scripts/verify-store.mjs
 node scripts/verify-gameplay.mjs
