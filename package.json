@@ -7,24 +7,24 @@
         "build": "vite build"
     },
     "devDependencies": {
-        "@inertiajs/vue3": "~3.9.1",
+        "@inertiajs/vue3": "^3.11.0",
         "@tailwindcss/forms": "^0.5.11",
-        "@vitejs/plugin-vue": "^6.0.10",
-        "axios": "^1.21.0",
-        "laravel-vite-plugin": "^3.2.0",
-        "tailwindcss": "^4.3.3",
-        "vite": "^8.3.5",
-        "vue": "^3.5.44",
-        "@tailwindcss/vite": "^4.3.3",
-        "playwright": "1.64.1"
+        "@vitejs/plugin-vue": "^6.1.1",
+        "axios": "^1.22.0",
+        "laravel-vite-plugin": "^3.2.1",
+        "tailwindcss": "^4.3.5",
+        "vite": "^8.4.1",
+        "vue": "^3.5.47",
+        "@tailwindcss/vite": "^4.3.5",
+        "playwright": "1.65.2"
     },
     "dependencies": {
         "pinia": "^4.1.0",
         "pinia-plugin-persistedstate": "^4.7.1",
         "@vue/devtools-api": "^8.2.1"
     },
-    "packageManager": "pnpm@12.16.1",
+    "packageManager": "pnpm@12.28.0",
     "engines": {
-        "node": ">=26.13.0 <27"
+        "node": ">=26.13.1 <27"
     }
 }
