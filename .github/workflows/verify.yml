@@ -35,7 +35,7 @@ jobs:
         with:
           php-version: ${{ steps.runtime.outputs.php }}
           extensions: curl, dom, fileinfo, mbstring, openssl, pcntl, pdo_mysql, pdo_sqlite, posix, session, sqlite3, tokenizer, xml
-          tools: composer:2.10.3
+          tools: composer:2.11.3
           coverage: none
       - name: Build isolated exact PHP CLI
         timeout-minutes: 20
